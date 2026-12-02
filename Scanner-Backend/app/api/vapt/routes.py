@@ -12,8 +12,9 @@ import os
 import uuid
 import zipfile
 
-from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, UploadFile
+from fastapi import APIRouter, BackgroundTasks, Depends, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import StreamingResponse
+from sqlalchemy import extract, func
 from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -27,7 +28,6 @@ from app.api.vapt.report_generator import generate_vapt_report_pdf, generate_vap
 from app.api.vapt.schemas import (
     VaptFindingStatusUpdate,
     VaptImportDetail,
-    VaptImportListItem,
     VaptUploadResponse,
 )
 from app.core.middleware import protect, require_admin_or_soc_analyst, require_soc_analyst, require_vapt_access
@@ -37,6 +37,8 @@ from app.api.vapt import schedule_service
 
 # A client organization can request/be approved for up to this many VAPT regions.
 MAX_VAPT_REGIONS_PER_ORG = 5
+VAPT_LIST_PAGE_SIZE = 25
+VAPT_LIST_MAX_PAGE_SIZE = 100
 from app.core.websocket_manager import ws_manager
 from app.api.admin.service import _maybe_create_alert, _record_audit_log
 from app.api.vapt.maintenance import run_vapt_due_date_reminders
@@ -1548,6 +1550,35 @@ def _to_list_item(record: VaptImport, uploader_email: str | None = None) -> dict
     }
 
 
+def _vapt_period_filters(
+    query,
+    available_years: list[int],
+    year: str | None,
+    month: int | None,
+):
+    """Apply the report library's default year/month filter and return its year."""
+    if year is None:
+        current_year = datetime.now(timezone.utc).year
+        effective_year = current_year if current_year in available_years else (available_years[0] if available_years else None)
+    elif year.strip().lower() == "all":
+        effective_year = None
+    else:
+        try:
+            effective_year = int(year)
+        except (TypeError, ValueError):
+            raise HTTPException(status_code=400, detail="year must be a year number or 'all'.")
+        if effective_year not in available_years:
+            effective_year = None
+            query = query.filter(extract("year", VaptImport.created_at) == -1)
+            return query, effective_year
+
+    if effective_year is not None:
+        query = query.filter(extract("year", VaptImport.created_at) == effective_year)
+    if month is not None:
+        query = query.filter(extract("month", VaptImport.created_at) == month)
+    return query, effective_year
+
+
 def _to_detail(record: VaptImport, uploader_email: str | None = None) -> dict:
     findings = group_stored_findings(record.findings or [])
     severity_distribution = {severity: 0 for severity in ("critical", "high", "medium", "low", "info")}
@@ -2371,28 +2402,93 @@ async def upload_vapt_report(
     return _to_detail(record, uploader_email=current_user.email)
 
 
-@router.get("/imports", response_model=list[VaptImportListItem])
+@router.get("/imports")
 def list_vapt_imports(
+    page: int | None = Query(None, ge=1),
+    page_size: int = Query(VAPT_LIST_PAGE_SIZE, ge=1, le=VAPT_LIST_MAX_PAGE_SIZE),
+    year: str | None = None,
+    month: int | None = Query(None, ge=1, le=12),
+    region: str | None = None,
     db: Session = Depends(get_db),
     current_user: User = Depends(require_vapt_access),
 ):
-    """List the org's VAPT imports (newest first)."""
+    """Return one page of the org's VAPT imports (newest first)."""
     if not current_user.org_id:
         raise HTTPException(
             status_code=400,
             detail="User not associated with an organization.",
         )
-    records = (
-        db.query(VaptImport)
+    base_query = db.query(VaptImport).filter(VaptImport.org_id == current_user.org_id)
+    if page is None:
+        records = base_query.order_by(VaptImport.created_at.desc()).all()
+        emails = _uploader_email_map(db, records)
+        return [
+            _to_list_item(r, uploader_email=emails.get(str(r.uploaded_by)) if r.uploaded_by else None)
+            for r in records
+        ]
+    available_years = [
+        int(row[0])
+        for row in db.query(extract("year", VaptImport.created_at))
         .filter(VaptImport.org_id == current_user.org_id)
-        .order_by(VaptImport.created_at.desc())
+        .distinct()
+        .all()
+        if row[0] is not None
+    ]
+    available_years.sort(reverse=True)
+    query, effective_year = _vapt_period_filters(base_query, available_years, year, month)
+    region_codes = [
+        row[0]
+        for row in base_query.with_entities(VaptImport.region).distinct().all()
+        if row[0]
+    ]
+    if region and region.strip():
+        query = query.filter(VaptImport.region == region.strip().upper())
+
+    total = query.order_by(None).count()
+    total_findings, worst_score = (
+        query.with_entities(
+            func.coalesce(func.sum(VaptImport.total_findings), 0),
+            func.coalesce(func.max(VaptImport.risk_score), 0),
+        ).first()
+        or (0, 0)
+    )
+    records = (
+        query.order_by(VaptImport.created_at.desc(), VaptImport.import_id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
         .all()
     )
     emails = _uploader_email_map(db, records)
-    return [
-        _to_list_item(r, uploader_email=emails.get(str(r.uploaded_by)) if r.uploaded_by else None)
-        for r in records
-    ]
+    available_months = []
+    if effective_year is not None:
+        available_months = sorted(
+            int(row[0])
+            for row in db.query(extract("month", VaptImport.created_at))
+            .filter(
+                VaptImport.org_id == current_user.org_id,
+                extract("year", VaptImport.created_at) == effective_year,
+            )
+            .distinct()
+            .all()
+            if row[0] is not None
+        )
+    return {
+        "items": [
+            _to_list_item(r, uploader_email=emails.get(str(r.uploaded_by)) if r.uploaded_by else None)
+            for r in records
+        ],
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "available_years": available_years,
+        "available_months": available_months,
+        "available_regions": sorted({str(code).strip().upper() for code in region_codes}),
+        "effective_year": effective_year,
+        "summary": {
+            "total_findings": int(total_findings or 0),
+            "worst_score": int(worst_score or 0),
+        },
+    }
 
 
 def _verification_finding_key(finding: dict) -> tuple:
@@ -4200,17 +4296,53 @@ async def approve_client_next_vapt_due_date(
 # ------------------ Admin: rescan requests management -------------------
 @router.get("/admin/vapt/rescan-requests")
 def list_admin_rescan_requests(
+    page: int | None = Query(None, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
     db: Session = Depends(get_db),
     current_user: User = Depends(require_admin_or_soc_analyst),
 ):
     """List rescan requests for SOC/admin panel."""
-    # return schedules with any active or recent status
-    schedules = (
+    query = (
         db.query(VaptRescanSchedule)
         .filter(VaptRescanSchedule.status.in_(["scheduled", "requested", "approved", "completed", "completed_with_errors", "failed", "expired"]))
-        .order_by(VaptRescanSchedule.scheduled_at.desc())
+    )
+    reminder_cutoff = datetime.now(timezone.utc) + timedelta(hours=24)
+    reminder_schedules = (
+        db.query(VaptRescanSchedule)
+        .filter(
+            VaptRescanSchedule.status == "approved",
+            VaptRescanSchedule.notified.is_(False),
+            VaptRescanSchedule.scheduled_at <= reminder_cutoff,
+        )
         .all()
     )
+    if reminder_schedules:
+        try:
+            from app.utils.email import send_vapt_rescan_reminder_email
+            soc_emails = {u.email for u in db.query(User).filter(User.role == "soc_analyst").all() if u.email}
+            for schedule in reminder_schedules:
+                imp = db.query(VaptImport).filter(VaptImport.import_id == schedule.import_id).first()
+                for email in soc_emails:
+                    try:
+                        send_vapt_rescan_reminder_email(
+                            email,
+                            str(schedule.import_id),
+                            imp.file_name if imp else str(schedule.import_id),
+                            schedule.scheduled_at.isoformat(),
+                        )
+                    except Exception:
+                        pass
+                schedule.notified = True
+                db.add(schedule)
+            db.commit()
+        except Exception:
+            db.rollback()
+
+    total = query.count() if page is not None else None
+    schedules_query = query.order_by(VaptRescanSchedule.scheduled_at.desc(), VaptRescanSchedule.id.desc())
+    if page is not None:
+        schedules_query = schedules_query.offset((page - 1) * page_size).limit(page_size)
+    schedules = schedules_query.all()
     org_ids = {s.org_id for s in schedules}
     user_ids = {s.created_by for s in schedules}
     orgs = {org.org_id: org for org in db.query(Organization).filter(Organization.org_id.in_(org_ids)).all()} if org_ids else {}
@@ -4219,23 +4351,6 @@ def list_admin_rescan_requests(
     out = []
     for s in schedules:
         imp = db.query(VaptImport).filter(VaptImport.import_id == s.import_id).first()
-        scheduled_at = s.scheduled_at
-        if scheduled_at.tzinfo is None:
-            scheduled_at = scheduled_at.replace(tzinfo=timezone.utc)
-        if s.status == "approved" and not s.notified and scheduled_at <= datetime.now(timezone.utc) + timedelta(hours=24):
-            try:
-                from app.utils.email import send_vapt_rescan_reminder_email
-                soc_emails = {u.email for u in db.query(User).filter(User.role == "soc_analyst").all() if u.email}
-                for email in soc_emails:
-                    try:
-                        send_vapt_rescan_reminder_email(email, str(s.import_id), imp.file_name if imp else str(s.import_id), s.scheduled_at.isoformat())
-                    except Exception:
-                        pass
-                s.notified = True
-                db.add(s)
-                db.commit()
-            except Exception:
-                db.rollback()
         org = orgs.get(s.org_id)
         user = users.get(s.created_by)
         org_domain = None
@@ -4263,7 +4378,9 @@ def list_admin_rescan_requests(
             "error_message": getattr(s, 'error_message', None),
             "created_at": s.created_at,
         })
-    return out
+    if page is None:
+        return out
+    return {"items": out, "total": total, "page": page, "page_size": page_size}
 
 
 class AdminRescheduleRequest(BaseModel):

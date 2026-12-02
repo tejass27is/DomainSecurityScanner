@@ -8,7 +8,7 @@ import uuid
 from datetime import datetime, timedelta, timezone
 
 from fastapi import HTTPException
-from sqlalchemy import Text, cast
+from sqlalchemy import Text, cast, func
 from sqlalchemy.orm import Session
 from sqlalchemy.orm.attributes import flag_modified
 
@@ -460,6 +460,10 @@ def get_users_by_org(db: Session) -> dict:
 
     admin_only = [u for u in unassigned_users if u.role == "admin"]
     soc_analyst_only = [u for u in unassigned_users if u.role == "soc_analyst"]
+    vapt_summaries = _get_admin_vapt_org_summaries(
+        db,
+        [org.org_id for org in organizations],
+    )
 
     return {
         "organizations": [
@@ -467,7 +471,7 @@ def get_users_by_org(db: Session) -> dict:
                 "org_id": org.org_id,
                 "domain": org.domain,
                 "max_domains": org.max_domains,
-                "vapt": _get_admin_vapt_org_summary(db, org.org_id),
+                "vapt": vapt_summaries[org.org_id],
                 "users": [
                     _serialize_user(user, blocked_emails)
                     for user in users_by_org.get(org.org_id, [])
@@ -486,24 +490,63 @@ def get_users_by_org(db: Session) -> dict:
     }
 
 
-def _get_admin_vapt_org_summary(db: Session, org_id: str) -> dict:
-    rows = db.query(OrganizationRegion, Region).join(Region, OrganizationRegion.region_id == Region.region_id).filter(OrganizationRegion.org_id == org_id).all()
-    imports = db.query(VaptImport).filter(VaptImport.org_id == org_id).all()
-    return {
-        "approved_regions": [
-            {
+def _get_admin_vapt_org_summaries(db: Session, org_ids: list[str]) -> dict[str, dict]:
+    summaries = {
+        org_id: {
+            "approved_regions": [],
+            "pending_regions": [],
+            "rejected_regions": [],
+            "report_count": 0,
+            "latest_report_at": None,
+        }
+        for org_id in org_ids
+    }
+    if not org_ids:
+        return summaries
+
+    region_rows = (
+        db.query(OrganizationRegion, Region)
+        .join(Region, OrganizationRegion.region_id == Region.region_id)
+        .filter(OrganizationRegion.org_id.in_(org_ids))
+        .all()
+    )
+    for row, region in region_rows:
+        summary = summaries[row.org_id]
+        if row.status == "approved":
+            summary["approved_regions"].append({
                 "code": region.code,
                 "name": region.name,
                 "checklist_review_status": row.checklist_review_status,
-            }
-            for row, region in rows
-            if row.status == "approved"
-        ],
-        "pending_regions": [{"code": region.code, "name": region.name, "testing_start_at": row.testing_start_at, "testing_timezone": row.testing_timezone, "rejection_reason": row.rejection_reason} for row, region in rows if row.status == "pending"],
-        "rejected_regions": [{"code": region.code, "name": region.name, "rejection_reason": row.rejection_reason} for row, region in rows if row.status == "rejected"],
-        "report_count": len(imports),
-        "latest_report_at": max((item.created_at for item in imports if item.created_at), default=None),
-    }
+            })
+        elif row.status == "pending":
+            summary["pending_regions"].append({
+                "code": region.code,
+                "name": region.name,
+                "testing_start_at": row.testing_start_at,
+                "testing_timezone": row.testing_timezone,
+                "rejection_reason": row.rejection_reason,
+            })
+        elif row.status == "rejected":
+            summary["rejected_regions"].append({
+                "code": region.code,
+                "name": region.name,
+                "rejection_reason": row.rejection_reason,
+            })
+
+    import_summaries = (
+        db.query(
+            VaptImport.org_id,
+            func.count(VaptImport.import_id),
+            func.max(VaptImport.created_at),
+        )
+        .filter(VaptImport.org_id.in_(org_ids))
+        .group_by(VaptImport.org_id)
+        .all()
+    )
+    for org_id, report_count, latest_report_at in import_summaries:
+        summaries[org_id]["report_count"] = report_count
+        summaries[org_id]["latest_report_at"] = latest_report_at
+    return summaries
 
 
 def block_email(email: str, current_admin: User, db: Session, ip_address: str | None = None, public_ip: str | None = None) -> dict:

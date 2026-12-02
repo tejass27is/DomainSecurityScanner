@@ -19,6 +19,10 @@ import {
   fmtCvss,
   formatLabel,
 } from "../utils/vaptReport";
+import {
+  getEffectiveFindingStatus,
+  getVaptFindingStatusCounts,
+} from "../utils/vaptFindingStatus";
 
 // ─── Finding workflow status labels/badges (read-only mode) ──────────────────
 
@@ -249,14 +253,15 @@ function ExpandableText({ text = "", maxLength = 160 }) {
 
 function FindingTableRow({
   finding,
+  draft,
   onDraftChange,
   readOnly = false,
   allowSocFlag = false,
   socReviewFlagDraft,
   onSocReviewFlagDraftChange,
 }) {
-  const [status, setStatus] = useState(finding.status || "pending");
-  const [comment, setComment] = useState(finding.comment || "");
+  const [status, setStatus] = useState(draft?.status ?? finding.status ?? "pending");
+  const [comment, setComment] = useState(draft?.comment ?? finding.comment ?? "");
   const requiresTriage = requiresFindingTriage(finding);
   const socReviewFlags = Array.isArray(finding.soc_review_flags) ? finding.soc_review_flags : [];
   const cves = (finding.cves || []).filter(Boolean);
@@ -1438,6 +1443,7 @@ export default function VaptReport() {
   const [sevFilter, setSevFilter] = useState(null);
   const [statusFilter, setStatusFilter] = useState(null);
   const [catFilter, setCatFilter] = useState(null);
+  const [findingsPage, setFindingsPage] = useState(1);
   const [draftChanges, setDraftChanges] = useState({});
   const [bulkSaving, setBulkSaving] = useState(false);
   const [bulkSaveError, setBulkSaveError] = useState("");
@@ -1504,22 +1510,30 @@ export default function VaptReport() {
       try {
         const profile = JSON.parse(localStorage.getItem("user") || "null");
         const isStaff = profile?.role === "admin" || profile?.role === "soc_analyst";
+        const loadReport = () => isPlatformView
+          ? getVaptImportAdmin(importId, token)
+          : getVaptImport(importId, token);
         if (!isPlatformView && !isStaff) {
-          const status = await getVaptAccessStatus(token);
+          const [status, reportResult] = await Promise.all([
+            getVaptAccessStatus(token),
+            loadReport().then(
+              (data) => ({ data }),
+              (error) => ({ error }),
+            ),
+          ]);
           if (!status?.vapt_access_enabled) {
             if (!cancelled) navigate("/vapt", { replace: true });
             return;
           }
+          if (reportResult.error) throw reportResult.error;
+          if (!cancelled) setRecord(reportResult.data);
+        } else {
+          const data = await loadReport();
+          if (!cancelled) setRecord(data);
         }
 
-        const data = isPlatformView
-          ? await getVaptImportAdmin(importId, token)
-          : await getVaptImport(importId, token);
         if (!cancelled) {
-          setRecord(data);
-        }
-        if (!cancelled) {
-          await refreshRescanSchedules();
+          void refreshRescanSchedules();
         }
       } catch (err) {
         if (!cancelled) setError(err?.message || "Failed to load the report.");
@@ -2023,24 +2037,10 @@ export default function VaptReport() {
       .sort((a, b) => b.count - a.count);
   }, [record]);
 
-  const statusCounts = useMemo(() => {
-    const counts = {
-      all: 0,
-      pending: 0,
-      solved: 0,
-      ignore: 0,
-      false_positive: 0,
-    };
-    const findings = record?.findings || [];
-    counts.all = findings.length;
-    findings.forEach((f) => {
-      const status = (f.status || "pending").toLowerCase();
-      if (counts[status] != null) {
-        counts[status] += 1;
-      }
-    });
-    return counts;
-  }, [record]);
+  const statusCounts = useMemo(
+    () => getVaptFindingStatusCounts(record?.findings || [], draftChanges),
+    [record, draftChanges],
+  );
 
   const filteredFindings = useMemo(() => {
     if (!record) return [];
@@ -2049,7 +2049,7 @@ export default function VaptReport() {
     return (record.findings || []).filter((f) => {
       if (sevFilter && (f.severity_label || "").toLowerCase() !== sevFilter) return false;
       if (catFilter && (f.category || "").toLowerCase() !== catFilter.toLowerCase()) return false;
-      if (statusFilter && (f.status || "pending").toLowerCase() !== statusFilter) return false;
+      if (statusFilter && getEffectiveFindingStatus(f, draftChanges) !== statusFilter) return false;
       if (ipValue) {
         const hosts = (f.affected_hosts || []).join(" ").toLowerCase();
         const hostField = (f.host || "").toLowerCase();
@@ -2069,7 +2069,19 @@ export default function VaptReport() {
       ].join(" ").toLowerCase();
       return hay.includes(q);
     });
-  }, [record, search, ipFilter, sevFilter, statusFilter, catFilter]);
+  }, [record, search, ipFilter, sevFilter, statusFilter, catFilter, draftChanges]);
+
+  const findingsPerPage = 25;
+  const findingsPageCount = Math.max(1, Math.ceil(filteredFindings.length / findingsPerPage));
+  const visibleFindingsPage = Math.min(findingsPage, findingsPageCount);
+  const visibleFindings = filteredFindings.slice(
+    (visibleFindingsPage - 1) * findingsPerPage,
+    visibleFindingsPage * findingsPerPage,
+  );
+
+  useEffect(() => {
+    setFindingsPage(1);
+  }, [search, ipFilter, sevFilter, statusFilter, catFilter]);
 
   const hasInvalidDraft = useMemo(() => Object.values(draftChanges).some((draft) => {
     const status = (draft.status || "").toLowerCase();
@@ -2376,22 +2388,6 @@ export default function VaptReport() {
                     <input type="datetime-local" min={minimumDateTimeLocal(browserTimezone())} value={clientDueDate} onChange={(e) => setClientDueDate(e.target.value)} className="mt-1 block rounded-lg border border-sky-200 bg-white px-3 py-2 text-sm text-slate-900 dark:border-sky-800 dark:bg-slate-900 dark:text-slate-100" />
                   </label>
                   <button type="button" onClick={handleClientDueDate} disabled={!clientDueDate} className="rounded-lg bg-sky-600 px-4 py-2 text-sm font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">Complete closure</button>
-                </div>
-              </div>
-            )}
-            {isPlatformView && record.remediation_review_status === "pending_soc_review" && (
-              <div className="mt-3 space-y-2">
-                <p className="text-xs text-slate-600 dark:text-slate-300">
-                  To ask the client to revisit an Ignore or False positive decision, flag it in the finding row and provide a reason before requesting follow-up.
-                </p>
-                <div className="flex flex-wrap gap-2">
-                  <button type="button" onClick={() => handleRemediationReview("approved")} disabled={remediationReviewLoading || hasSelectedSocFlags} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-emerald-700 hover:shadow-md active:translate-y-0 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-70">
-                    {remediationReviewLoading ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />} {remediationReviewLoading ? "Reviewing…" : "Accept client remediation"}
-                  </button>
-                  <button type="button" onClick={() => handleRemediationReview("changes_requested")} disabled={remediationReviewLoading || !hasSelectedSocFlags || hasInvalidSocFlags} className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
-                    {remediationReviewLoading ? "Sending…" : "Request client follow-up"}
-                  </button>
-                  <button type="button" onClick={() => handleRemediationReview("rejected")} disabled={remediationReviewLoading || hasSelectedSocFlags} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-700 disabled:cursor-not-allowed disabled:opacity-50">Request more remediation</button>
                 </div>
               </div>
             )}
@@ -2771,6 +2767,11 @@ export default function VaptReport() {
 
         <div className="mb-6 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
           <p className="mb-3 text-xs font-black uppercase tracking-wider text-slate-400">Status summary</p>
+          {!isPlatformView && canSubmitClientReview && Object.keys(draftChanges).length > 0 && (
+            <p className="mb-3 text-xs text-amber-700 dark:text-amber-400">
+              Counts include unsaved selections. Save changes to keep them.
+            </p>
+          )}
           <div className="flex flex-wrap gap-2">
             {[
               { key: "all", label: "All", count: statusCounts.all },
@@ -2793,6 +2794,36 @@ export default function VaptReport() {
             })}
           </div>
         </div>
+
+        {findingsPageCount > 1 && (
+          <div className="mb-3 flex flex-wrap items-center justify-between gap-3 text-sm text-slate-600 dark:text-slate-300">
+            <span>
+              Showing {(visibleFindingsPage - 1) * findingsPerPage + 1}–
+              {Math.min(visibleFindingsPage * findingsPerPage, filteredFindings.length)} of {filteredFindings.length} matching findings
+            </span>
+            <div className="flex items-center gap-2">
+              <button
+                type="button"
+                onClick={() => setFindingsPage((page) => Math.max(1, page - 1))}
+                disabled={visibleFindingsPage === 1}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700"
+                aria-label="Previous findings page"
+              >
+                Previous
+              </button>
+              <span>Page {visibleFindingsPage} of {findingsPageCount}</span>
+              <button
+                type="button"
+                onClick={() => setFindingsPage((page) => Math.min(findingsPageCount, page + 1))}
+                disabled={visibleFindingsPage === findingsPageCount}
+                className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:cursor-not-allowed disabled:opacity-50 dark:border-slate-700"
+                aria-label="Next findings page"
+              >
+                Next
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* ── Findings ── */}
         {filteredFindings.length === 0 ? (
@@ -2856,10 +2887,11 @@ export default function VaptReport() {
                   </tr>
                 </thead>
                 <tbody>
-                  {filteredFindings.map((f) => (
+                  {visibleFindings.map((f) => (
                     <FindingTableRow
                       key={`${f.id}-${f.status || "pending"}-${f.comment || ""}-${f.soc_review_flags?.length || 0}`}
                       finding={f}
+                      draft={draftChanges[String(f.id)]}
                       onDraftChange={
                         canSubmitClientReview
                         && (
@@ -2941,6 +2973,23 @@ export default function VaptReport() {
               )}
             </div>
           </div>
+        )}
+        {isPlatformView && record.remediation_review_status === "pending_soc_review" && (
+          <section className="mt-4 rounded-2xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900">
+            <h2 className="text-sm font-bold text-slate-900 dark:text-slate-100">SOC remediation decision</h2>
+            <p className="mt-1 text-sm text-slate-600 dark:text-slate-300">
+              Review the client’s finding decisions above. Flag Ignore or False positive findings in their rows before requesting follow-up.
+            </p>
+            <div className="mt-3 flex flex-wrap gap-2">
+              <button type="button" onClick={() => handleRemediationReview("approved")} disabled={remediationReviewLoading || hasSelectedSocFlags} className="inline-flex items-center gap-2 rounded-lg bg-emerald-600 px-3 py-1.5 text-xs font-semibold text-white shadow-sm transition-all duration-200 hover:-translate-y-0.5 hover:bg-emerald-700 hover:shadow-md active:translate-y-0 active:scale-[0.97] focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-emerald-500 focus-visible:ring-offset-2 disabled:cursor-wait disabled:opacity-70">
+                {remediationReviewLoading ? <Loader2 size={14} className="animate-spin" /> : <CheckCircle2 size={14} />} {remediationReviewLoading ? "Reviewing…" : "Accept client remediation"}
+              </button>
+              <button type="button" onClick={() => handleRemediationReview("changes_requested")} disabled={remediationReviewLoading || !hasSelectedSocFlags || hasInvalidSocFlags} className="rounded-lg bg-amber-600 px-3 py-1.5 text-xs font-semibold text-white disabled:cursor-not-allowed disabled:opacity-50">
+                {remediationReviewLoading ? "Sending…" : "Request client follow-up"}
+              </button>
+              <button type="button" onClick={() => handleRemediationReview("rejected")} disabled={remediationReviewLoading || hasSelectedSocFlags} className="rounded-lg border border-amber-300 bg-amber-50 px-3 py-1.5 text-xs font-semibold text-amber-700 disabled:cursor-not-allowed disabled:opacity-50">Request more remediation</button>
+            </div>
+          </section>
         )}
           </>
         )}

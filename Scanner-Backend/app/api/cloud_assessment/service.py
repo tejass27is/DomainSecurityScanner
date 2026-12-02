@@ -18,6 +18,8 @@ from app.api.cloud_assessment.schemas import (
     AzureAssessmentRequest,
     CloudAssessmentRequest,
     GcpAssessmentRequest,
+    GithubAssessmentRequest,
+    Microsoft365AssessmentRequest,
 )
 from app.db.base import SessionLocal
 from app.db.models import CloudSecurityAssessment
@@ -57,6 +59,7 @@ PROVIDER_CREDENTIAL_ENV_VARS = {
     "CLOUDSDK_AUTH_ACCESS_TOKEN",
     "GOOGLE_CLOUD_PROJECT",
     "GOOGLE_CLOUD_PROJECT_ID",
+    "GITHUB_PERSONAL_ACCESS_TOKEN",
 }
 CREDENTIAL_CHECKS = {
     "aws": "import boto3; print(boto3.client('sts').get_caller_identity()['Account'])",
@@ -81,6 +84,27 @@ with urlopen(request, timeout=20) as response:
     if not json.load(response).get("access_token"):
         raise RuntimeError("Azure did not return an access token.")
 """,
+    "m365": """
+import json
+import os
+from urllib.parse import quote, urlencode
+from urllib.request import Request, urlopen
+
+tenant_id = quote(os.environ["AZURE_TENANT_ID"], safe="")
+request = Request(
+    f"https://login.microsoftonline.com/{tenant_id}/oauth2/v2.0/token",
+    data=urlencode({
+        "client_id": os.environ["AZURE_CLIENT_ID"],
+        "client_secret": os.environ["AZURE_CLIENT_SECRET"],
+        "grant_type": "client_credentials",
+        "scope": "https://graph.microsoft.com/.default",
+    }).encode(),
+    headers={"Content-Type": "application/x-www-form-urlencoded"},
+)
+with urlopen(request, timeout=20) as response:
+    if not json.load(response).get("access_token"):
+        raise RuntimeError("Microsoft 365 did not return an access token.")
+""",
     "gcp": """
 import json
 import sys
@@ -92,6 +116,22 @@ credentials = service_account.Credentials.from_service_account_info(
     scopes=["https://www.googleapis.com/auth/cloud-platform"],
 )
 credentials.refresh(Request())
+""",
+    "github": """
+import os
+from urllib.request import Request, urlopen
+
+request = Request(
+    "https://api.github.com/user",
+    headers={
+        "Accept": "application/vnd.github+json",
+        "Authorization": f"Bearer {os.environ['GITHUB_PERSONAL_ACCESS_TOKEN']}",
+        "X-GitHub-Api-Version": "2022-11-28",
+    },
+)
+with urlopen(request, timeout=20) as response:
+    if response.status != 200:
+        raise RuntimeError("GitHub did not accept the personal access token.")
 """,
 }
 
@@ -211,7 +251,7 @@ def _redact_prowler_log(output: str, credential_values: Mapping[str, str]) -> st
 
 def _read_live_prowler_findings(output_directory: Path) -> list[dict[str, Any]]:
     findings = []
-    for csv_file in sorted(output_directory.glob("*.csv")):
+    for csv_file in sorted(output_directory.rglob("*.csv")):
         csv_text = csv_file.read_text(encoding="utf-8-sig", errors="replace")
         findings.extend(_normalize_csv_findings(csv_text))
     return findings
@@ -365,6 +405,10 @@ def _scan_command(
         command.extend(["--subscription-ids", *scope["subscription_ids"]])
     elif provider == "gcp":
         command.extend(["--project-ids", *scope["project_ids"]])
+    elif provider == "m365":
+        command.append("--sp-env-auth")
+    elif provider == "github" and scope.get("organization_names"):
+        command.extend(["--organization", *scope["organization_names"]])
     return command
 
 
@@ -386,7 +430,7 @@ def _provider_environment(
         )
         if credential_values.get("session_token"):
             process_environment["AWS_SESSION_TOKEN"] = credential_values["session_token"]
-    elif provider == "azure":
+    elif provider in {"azure", "m365"}:
         process_environment.update(
             {
                 "AZURE_TENANT_ID": credential_values["tenant_id"],
@@ -394,11 +438,15 @@ def _provider_environment(
                 "AZURE_CLIENT_SECRET": credential_values["client_secret"],
             }
         )
+    elif provider == "github":
+        process_environment["GITHUB_PERSONAL_ACCESS_TOKEN"] = (
+            credential_values["personal_access_token"]
+        )
     return process_environment
 
 
 def _load_csv_findings(output_directory: Path) -> list[dict[str, str]]:
-    csv_files = sorted(output_directory.glob("*.csv"))
+    csv_files = sorted(output_directory.rglob("*.csv"))
     if not csv_files:
         raise RuntimeError("The cloud assessment completed without producing a report.")
     findings = []
@@ -535,7 +583,7 @@ def _run_prowler_with_progress(
                 if elapsed >= PROWLER_TIMEOUT_SECONDS:
                     raise subprocess.TimeoutExpired(command, PROWLER_TIMEOUT_SECONDS)
 
-                report_files = list(log_path.parent.glob("*.csv"))
+                report_files = list(log_path.parent.rglob("*.csv"))
                 output_size = log_path.stat().st_size + sum(
                     report_file.stat().st_size for report_file in report_files
                 )
@@ -561,7 +609,7 @@ def _run_prowler_with_progress(
             if output_errors:
                 raise RuntimeError("Could not capture Prowler CLI output.") from output_errors[0]
             returncode = process.wait()
-            report_files = list(log_path.parent.glob("*.csv"))
+            report_files = list(log_path.parent.rglob("*.csv"))
             output_size = log_path.stat().st_size + sum(
                 report_file.stat().st_size for report_file in report_files
             )
@@ -757,4 +805,21 @@ def request_credentials(request: CloudAssessmentRequest) -> tuple[str, dict[str,
             "service_account_json": request.service_account_json.get_secret_value(),
         }
         return "gcp", {"project_ids": request.project_ids}, credentials
+    if isinstance(request, Microsoft365AssessmentRequest):
+        credentials = {
+            "tenant_id": request.tenant_id,
+            "client_id": request.client_id,
+            "client_secret": request.client_secret.get_secret_value(),
+        }
+        return "m365", {"tenant_id": request.tenant_id}, credentials
+    if isinstance(request, GithubAssessmentRequest):
+        credentials = {
+            "personal_access_token": request.personal_access_token.get_secret_value(),
+        }
+        scope = (
+            {"organization_names": request.organization_names}
+            if request.organization_names
+            else {}
+        )
+        return "github", scope, credentials
     raise ValueError("Unsupported cloud provider.")

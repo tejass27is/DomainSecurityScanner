@@ -223,6 +223,17 @@ def _resource(finding: dict[str, Any]) -> str:
     )
 
 
+def _finding_scope(finding: dict[str, Any], provider: str) -> str:
+    scope_value = str(finding.get("region") or "").strip()
+    if scope_value:
+        return scope_value
+    if provider == "m365":
+        return "Tenant-wide"
+    if provider == "github":
+        return "Organization / repository"
+    return "Global"
+
+
 def _framework_alignment(findings: list[dict[str, Any]]) -> list[dict[str, Any]]:
     control_statuses: dict[tuple[str, str], set[str]] = defaultdict(set)
     for finding in findings:
@@ -360,7 +371,12 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
         for finding in findings:
             if _status(finding) == "FAIL":
                 severity_counts[_severity(finding)] += 1
-    report_findings = _aggregate_findings(findings)
+    provider_id = str(scan.get("provider") or "").lower()
+    report_findings = (
+        findings
+        if provider_id in {"m365", "github"}
+        else _aggregate_findings(findings)
+    )
     score, grade = _posture(report_findings)
     if score is None:
         posture = "Not Rated"
@@ -374,11 +390,39 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
         posture = "Poor"
     else:
         posture = "Critical"
-    provider = str(scan.get("provider") or "Cloud Infrastructure").upper()
-    account = summary.get("account_id") or ", ".join(
-        str(value) for value in (scan.get("scope") or {}).values()
-        if value
-    ) or "Default Scope"
+    provider = {
+        "aws": "Amazon Web Services (AWS)",
+        "azure": "Microsoft Azure",
+        "gcp": "Google Cloud Platform (GCP)",
+        "m365": "Microsoft 365",
+        "github": "GitHub",
+    }.get(provider_id, provider_id.upper() or "Cloud Infrastructure")
+    scope = scan.get("scope") if isinstance(scan.get("scope"), dict) else {}
+    account = summary.get("account_id")
+    if not account and provider_id == "github":
+        account = ", ".join(scope.get("organization_names") or []) or (
+            "All repositories accessible to the supplied token"
+        )
+    if not account and provider_id == "m365":
+        account = scope.get("tenant_id")
+    if not account:
+        account = ", ".join(str(value) for value in scope.values() if value) or "Default Scope"
+    target_label = {
+        "m365": "MICROSOFT 365 TENANT",
+        "github": "GITHUB ORGANIZATION / REPOSITORIES",
+    }.get(provider_id, "TARGET ACCOUNT")
+    service_label = {
+        "m365": "Microsoft 365 workload",
+        "github": "GitHub assessment area",
+    }.get(provider_id, "Service")
+    location_label = {
+        "m365": "Tenant scope",
+        "github": "Organization / scope",
+    }.get(provider_id, "Region")
+    issue_group_label = {
+        "m365": "Top Failing Workloads",
+        "github": "Top Failing Areas",
+    }.get(provider_id, "Top Failing Services")
     timestamp = scan.get("completed_at") or scan.get("created_at") or datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
     if isinstance(timestamp, str):
         try:
@@ -423,8 +467,8 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
 
     metadata = [
         [
-            Paragraph("<b>TARGET ACCOUNT</b>", style["label"]),
-            Paragraph("<b>CLOUD PROVIDER</b>", style["label"]),
+            Paragraph(f"<b>{_escape(target_label)}</b>", style["label"]),
+            Paragraph("<b>ASSESSMENT PROVIDER</b>", style["label"]),
             Paragraph("<b>CLIENT NAME</b>", style["label"]),
             Paragraph("<b>SCAN TIMESTAMP</b>", style["label"]),
         ],
@@ -599,7 +643,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
         Paragraph("<b>Failure Severity Distribution</b><br/><font size=7>By risk priority level</font>", ParagraphStyle(
             "CloudChartTitle1", alignment=1, fontName="Helvetica-Bold", fontSize=10, textColor=PRIMARY,
         )),
-        Paragraph("<b>Top Failing Services</b><br/><font size=7>Services with most failed checks</font>", ParagraphStyle(
+        Paragraph(f"<b>{_escape(issue_group_label)}</b><br/><font size=7>Areas with the most failed checks</font>", ParagraphStyle(
             "CloudChartTitle2", alignment=1, fontName="Helvetica-Bold", fontSize=10, textColor=PRIMARY,
         )),
     ]
@@ -756,7 +800,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
         Spacer(1, 10),
         Paragraph("Security Findings Explorer", style["h1"]),
         Paragraph(
-            f"Showing {failed} of {total} findings · Failures first, grouped by severity, service, and region",
+            f"Showing {failed} of {total} findings · Failures first, grouped by severity, assessment area, and scope",
             style["body"],
         ),
         PageBreak(),
@@ -768,7 +812,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
             _status(finding) != "FAIL",
             SEVERITY_ORDER.index(_severity(finding)),
             str(finding.get("service") or ""),
-            ", ".join(finding.get("regions") or [str(finding.get("region") or "Global")]),
+            _finding_scope(finding, provider_id),
             str(finding.get("check_id") or ""),
         ),
     )
@@ -780,8 +824,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
     for index, finding in enumerate(ordered_findings, 1):
         severity = _severity(finding)
         service = str(finding.get("service") or "Not specified")
-        region_names = finding.get("regions") or ([finding.get("region")] if finding.get("region") else [])
-        region = ", ".join(str(value) for value in region_names) or "Global"
+        region = _finding_scope(finding, provider_id)
         if severity != previous_severity:
             severity_count = sum(_severity(item) == severity for item in ordered_findings)
             severity_color, severity_bg = SEVERITY_COLORS[severity]
@@ -837,7 +880,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
             region_count = sum(
                 _severity(item) == severity
                 and str(item.get("service") or "Not specified") == service
-                and ", ".join(item.get("regions") or [str(item.get("region") or "Global")]) == region
+                and _finding_scope(item, provider_id) == region
                 for item in ordered_findings
             )
             region_heading = Table([[
@@ -875,8 +918,8 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
             ParagraphStyle(f"FindingSeverity{index}", fontName="Helvetica-Bold", fontSize=6.5, alignment=1),
         )
         finding_meta = Paragraph(
-            f"<b>Service:</b> {_escape(service.upper())} &nbsp; "
-            f"<b>Region:</b> {_escape(region)} &nbsp; "
+            f"<b>{_escape(service_label)}:</b> {_escape(service.upper())} &nbsp; "
+            f"<b>{_escape(location_label)}:</b> {_escape(region)} &nbsp; "
             f"<b>ID:</b> <font color='{ACCENT.hexval()}'>{_escape(finding.get('check_id'))}</font>",
             ParagraphStyle(f"FindingMeta{index}", fontName="Helvetica", fontSize=6.5, leading=9, textColor=TEXT_MAIN),
         )
@@ -969,7 +1012,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
         for finding in manual_findings:
             rows = [
                 [Paragraph("<b>Check:</b>", style["label"]), Paragraph(f"<b>{_wrap_safe(finding.get('title'))}</b>", style["value"])],
-                [Paragraph("<b>Service / Region:</b>", style["label"]), Paragraph(f"{_escape(str(finding.get('service') or '').upper())} / {_escape(finding.get('region'))}", style["value"])],
+                [Paragraph(f"<b>{_escape(service_label)} / {_escape(location_label)}:</b>", style["label"]), Paragraph(f"{_escape(str(finding.get('service') or '').upper())} / {_escape(_finding_scope(finding, provider_id))}", style["value"])],
                 [Paragraph("<b>Resource:</b>", style["label"]), Paragraph(f"<font face='Courier' size=8>{_wrap_safe(_resource(finding))}</font>", style["value"])],
                 [Paragraph("<b>Details:</b>", style["label"]), Paragraph(_wrap_safe(finding.get("status_extended")), style["small"])],
             ]
@@ -989,8 +1032,8 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
             Spacer(1, 10),
         ])
         rows = [[
-            Paragraph("<b>Service</b>", style["header"]), Paragraph("<b>Check Title</b>", style["header"]),
-            Paragraph("<b>Check ID</b>", style["header"]), Paragraph("<b>Region</b>", style["header"]),
+            Paragraph(f"<b>{_escape(service_label)}</b>", style["header"]), Paragraph("<b>Check Title</b>", style["header"]),
+            Paragraph("<b>Check ID</b>", style["header"]), Paragraph(f"<b>{_escape(location_label)}</b>", style["header"]),
             Paragraph("<b>Resource</b>", style["header"]),
         ]]
         for finding in passed_findings:
@@ -998,7 +1041,7 @@ def generate_cloud_assessment_pdf(scan: dict[str, Any]) -> bytes:
                 Paragraph(_escape(str(finding.get("service") or "").upper()), style["small"]),
                 Paragraph(_wrap_safe(finding.get("title")), style["small"]),
                 Paragraph(_wrap_safe(finding.get("check_id")), style["small"]),
-                Paragraph(_escape(finding.get("region")), style["small"]),
+                Paragraph(_escape(_finding_scope(finding, provider_id)), style["small"]),
                 Paragraph(_wrap_safe(finding.get("resource_id") or "N/A"), style["small"]),
             ])
         table = Table(rows, colWidths=[60, 160, 100, 60, 143], repeatRows=1)

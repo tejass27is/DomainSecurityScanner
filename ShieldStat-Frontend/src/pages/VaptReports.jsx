@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { useNavigate } from "react-router-dom";
 import {
   Database, FileText, Globe, Layers, Download, Eye,
@@ -18,13 +18,7 @@ import {
   formatLabel,
 } from "../utils/vaptReport";
 import {
-  CURRENT_YEAR,
   MONTH_LABELS_SHORT,
-  getAvailableYears,
-  getAvailableMonths,
-  getAvailableRegions,
-  filterImportsByPeriod,
-  filterImportsByRegion,
 } from "../utils/vaptReportFilter";
 
 const FORMAT_ICON = {
@@ -75,6 +69,7 @@ function PeriodChip({ active, onClick, children }) {
 export default function VaptReports() {
   const navigate = useNavigate();
   const [imports, setImports] = useState([]);
+  const [pageInfo, setPageInfo] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   // Default = current year when the org has reports in it, else its newest year;
@@ -84,6 +79,9 @@ export default function VaptReports() {
   const [approvedRegionCodes, setApprovedRegionCodes] = useState([]);
   const [checklistUpdates, setChecklistUpdates] = useState([]);
   const [regionFilter, setRegionFilter] = useState(null);
+  const [page, setPage] = useState(1);
+  const [accessReady, setAccessReady] = useState(false);
+  const loadImportsRef = useRef(null);
 
   const loadImports = useCallback(async () => {
     const token = localStorage.getItem("token");
@@ -94,14 +92,25 @@ export default function VaptReports() {
     setLoading(true);
     setError("");
     try {
-      const data = await getVaptImports(token);
-      setImports(Array.isArray(data) ? data : []);
+      const data = await getVaptImports(token, {
+        page,
+        page_size: 25,
+        year: yearFilter,
+        month: monthFilter,
+        region: regionFilter,
+      });
+      setImports(data?.items || []);
+      setPageInfo(data);
     } catch (err) {
       setError(err?.message || "Failed to load imports.");
     } finally {
       setLoading(false);
     }
-  }, [navigate]);
+  }, [navigate, page, yearFilter, monthFilter, regionFilter]);
+
+  useEffect(() => {
+    loadImportsRef.current = loadImports;
+  }, [loadImports]);
 
   useEffect(() => {
     const token = localStorage.getItem("token");
@@ -115,7 +124,7 @@ export default function VaptReports() {
         const profile = JSON.parse(localStorage.getItem("user") || "null");
         const isStaff = profile?.role === "admin" || profile?.role === "soc_analyst";
         if (isStaff) {
-          loadImports();
+          setAccessReady(true);
           return;
         }
 
@@ -145,14 +154,18 @@ export default function VaptReports() {
           return;
         }
 
-        loadImports();
+        setAccessReady(true);
       } catch {
         navigate("/vapt", { replace: true });
       }
     };
 
     checkAccess();
-  }, [loadImports, navigate]);
+  }, [navigate]);
+
+  useEffect(() => {
+    if (accessReady) loadImports();
+  }, [accessReady, loadImports]);
 
   // ── WebSocket listener for rescan events ──
   useEffect(() => {
@@ -175,7 +188,7 @@ export default function VaptReports() {
       try {
         const message = JSON.parse(event.data);
         if (["vapt_access_requested", "vapt_region_requested", "vapt_rescan_scheduled", "vapt_rescan_approved", "vapt_rescan_date_requested", "vapt_rescan_completed", "vapt_rescan_rejected", "vapt_rescan_failed", "vapt_rescan_reminder", "report_published", "client_review_completed", "vapt_region_reviewed", "vapt_access_reviewed", "vapt_remediation_reviewed", "vapt_verification_decided", "vapt_verification_followup_requested", "vapt_verification_review_completed", "vapt_closure_pending_client_due_date", "vapt_cycle_closed"].includes(message.event)) {
-          if (!cancelled) loadImports();
+          if (!cancelled) loadImportsRef.current?.();
         }
       } catch {
         // ignore invalid payload
@@ -185,7 +198,7 @@ export default function VaptReports() {
       cancelled = true;
       ws.close();
     };
-  }, [loadImports]);
+  }, []);
 
 
   const handleDownload = useCallback(async (importId) => {
@@ -198,28 +211,24 @@ export default function VaptReports() {
     }
   }, []);
 
-  const availableYears = getAvailableYears(imports);
-  const defaultYear = availableYears.includes(CURRENT_YEAR)
-    ? CURRENT_YEAR
-    : availableYears[0] ?? null;
-  const effectiveYear = yearFilter === "all" ? null : (yearFilter ?? defaultYear);
-  const availableMonths = getAvailableMonths(imports, effectiveYear);
-  const availableRegionCodes = getAvailableRegions(imports, approvedRegionCodes);
-  const filteredImports = filterImportsByRegion(
-    filterImportsByPeriod(imports, {
-      year: effectiveYear,
-      month: monthFilter,
-    }),
-    regionFilter,
-  );
+  const availableYears = pageInfo?.available_years || [];
+  const effectiveYear = yearFilter === "all" ? null : (yearFilter ?? pageInfo?.effective_year ?? null);
+  const availableMonths = pageInfo?.available_months || [];
+  const availableRegionCodes = [...new Set([
+    ...(pageInfo?.available_regions || []),
+    ...approvedRegionCodes,
+  ])].sort();
+  const filteredImports = imports;
 
   const handleYearClick = (year) => {
     setYearFilter(year);
     setMonthFilter(null);
+    setPage(1);
   };
 
-  const totalFindings = filteredImports.reduce((acc, i) => acc + (i.total_findings || 0), 0);
-  const worstScore = filteredImports.reduce((acc, i) => Math.max(acc, i.risk_score || 0), 0);
+  const totalFindings = pageInfo?.summary?.total_findings || 0;
+  const worstScore = pageInfo?.summary?.worst_score || 0;
+  const totalPages = Math.max(1, Math.ceil((pageInfo?.total || 0) / (pageInfo?.page_size || 25)));
 
   return (
     <div className="min-h-screen text-slate-900 dark:text-slate-100">
@@ -274,7 +283,7 @@ export default function VaptReports() {
               <Database size={20} />
             </div>
             <div>
-              <p className="text-2xl font-extrabold leading-none">{filteredImports.length}</p>
+              <p className="text-2xl font-extrabold leading-none">{pageInfo?.total || 0}</p>
               <p className="mt-1 text-[11px] font-semibold uppercase tracking-wider text-slate-500 dark:text-slate-400">Imports</p>
             </div>
           </div>
@@ -304,9 +313,9 @@ export default function VaptReports() {
             <span className="mr-1 text-xs font-black uppercase tracking-[0.28em] text-slate-400 dark:text-slate-500">
               Region
             </span>
-            <PeriodChip active={!regionFilter} onClick={() => setRegionFilter(null)}>All Regions</PeriodChip>
+            <PeriodChip active={!regionFilter} onClick={() => { setRegionFilter(null); setPage(1); }}>All Regions</PeriodChip>
             {availableRegionCodes.map((code) => (
-              <PeriodChip key={code} active={regionFilter === code} onClick={() => setRegionFilter(code)}>
+              <PeriodChip key={code} active={regionFilter === code} onClick={() => { setRegionFilter(code); setPage(1); }}>
                 {code}
               </PeriodChip>
             ))}
@@ -354,12 +363,12 @@ export default function VaptReports() {
               <div className="rounded-2xl bg-white/90 p-4 shadow-sm dark:bg-slate-950/80">
                 <p className="text-xs font-black uppercase tracking-[0.28em] text-slate-400 dark:text-slate-500">Month</p>
                 <div className="mt-3 flex flex-wrap gap-2">
-                  <PeriodChip active={monthFilter == null} onClick={() => setMonthFilter(null)}>All</PeriodChip>
+                  <PeriodChip active={monthFilter == null} onClick={() => { setMonthFilter(null); setPage(1); }}>All</PeriodChip>
                   {availableMonths.map((month) => (
                     <PeriodChip
                       key={month}
                       active={monthFilter === month}
-                      onClick={() => setMonthFilter(month)}
+                      onClick={() => { setMonthFilter(month); setPage(1); }}
                     >
                       {MONTH_LABELS_SHORT[month - 1]}
                     </PeriodChip>
@@ -379,7 +388,7 @@ export default function VaptReports() {
               <p className="text-xs font-bold uppercase tracking-widest text-slate-500">Loading report library…</p>
             </div>
           </div>
-        ) : imports.length === 0 ? (
+        ) : availableYears.length === 0 ? (
           <div className="flex min-h-[50vh] flex-col items-center justify-center rounded-3xl border border-dashed border-slate-300 bg-white/60 p-12 text-center dark:border-slate-700 dark:bg-slate-900/40">
             <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-slate-800">
               <Database size={28} />
@@ -390,13 +399,13 @@ export default function VaptReports() {
               and downloadable PDFs.
             </p>
           </div>
-        ) : filteredImports.length === 0 ? (
+        ) : (pageInfo?.total || 0) === 0 ? (
           <div className="flex min-h-[50vh] flex-col items-center justify-center rounded-3xl border border-dashed border-slate-300 bg-white/60 p-12 text-center dark:border-slate-700 dark:bg-slate-900/40">
             <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-slate-800">
               <Database size={28} />
             </div>
             <h2 className="text-xl font-bold text-slate-800 dark:text-slate-200">
-              No reports in {effectiveYear}
+              No reports in {yearFilter === "all" ? "all years" : effectiveYear}
               {monthFilter != null ? ` / ${MONTH_LABELS_SHORT[monthFilter - 1]}` : ""}
               {regionFilter ? ` · ${regionFilter}` : ""}
             </h2>
@@ -494,6 +503,15 @@ export default function VaptReports() {
                   })}
                 </tbody>
               </table>
+            </div>
+            <div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-sm dark:border-slate-800">
+              <span className="text-slate-500 dark:text-slate-400">
+                {pageInfo.total === 0 ? "No reports" : `Page ${page} of ${totalPages} · ${pageInfo.total} reports`}
+              </span>
+              <div className="flex gap-2">
+                <button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Previous</button>
+                <button type="button" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Next</button>
+              </div>
             </div>
           </div>
         )}

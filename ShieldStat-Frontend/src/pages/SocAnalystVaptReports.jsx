@@ -14,11 +14,7 @@ import {
   formatLabel,
 } from "../utils/vaptReport";
 import {
-  CURRENT_YEAR,
   MONTH_LABELS_SHORT,
-  getAvailableYears,
-  getAvailableMonths,
-  filterImportsByPeriod,
 } from "../utils/vaptReportFilter";
 
 const FORMAT_ICON = {
@@ -77,19 +73,24 @@ export default function SocAnalystVaptReports() {
   });
   const canUpload = currentUser?.role === "soc_analyst";
   const [imports, setImports] = useState([]);
+  const [pageInfo, setPageInfo] = useState(null);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [rescanRequests, setRescanRequests] = useState([]);
+  const [rescanTotal, setRescanTotal] = useState(0);
+  const [searchInput, setSearchInput] = useState("");
   const [search, setSearch] = useState("");
   // Client first, then year (current year by default), then optional month.
   const [clientFilter, setClientFilter] = useState("");
   const [yearFilter, setYearFilter] = useState(null);
   const [monthFilter, setMonthFilter] = useState(null);
+  const [page, setPage] = useState(1);
   const [dueDateApprovalLoading, setDueDateApprovalLoading] = useState({});
   const [dueDateRejectionLoading, setDueDateRejectionLoading] = useState({});
   const [dueDateRejectionDraft, setDueDateRejectionDraft] = useState({});
 
   const wsRef = useRef(null);
+  const loadImportsRef = useRef(null);
 
   const loadImports = useCallback(async () => {
     const token = localStorage.getItem("token");
@@ -100,28 +101,52 @@ export default function SocAnalystVaptReports() {
     setLoading(true);
     setError("");
     try {
-      const data = await getAllVaptImports(token);
-      setImports(Array.isArray(data) ? data : []);
+      const data = await getAllVaptImports(token, {
+        page,
+        page_size: 25,
+        org_id: clientFilter || undefined,
+        year: yearFilter,
+        month: monthFilter,
+        search,
+      });
+      setImports(data?.items || []);
+      setPageInfo(data);
     } catch (err) {
       setError(err?.message || "Failed to load VAPT reports.");
     } finally {
       setLoading(false);
     }
-  }, [navigate]);
+  }, [navigate, page, clientFilter, yearFilter, monthFilter, search]);
 
   const refreshRescanRequests = useCallback(async () => {
     try {
       const token = localStorage.getItem("token");
       if (!token) return;
-      const data = await getAdminVaptRescanRequests(token);
-      setRescanRequests(Array.isArray(data) ? data : []);
+      const data = await getAdminVaptRescanRequests(token, { page: 1, page_size: 10 });
+      setRescanRequests(data?.items || []);
+      setRescanTotal(data?.total || 0);
     } catch {
       // ignore; keep current rescan state until next successful refresh
     }
   }, []);
 
   useEffect(() => {
+    loadImportsRef.current = loadImports;
+  }, [loadImports]);
+
+  useEffect(() => {
+    const timeout = setTimeout(() => {
+      setSearch(searchInput);
+      setPage(1);
+    }, 250);
+    return () => clearTimeout(timeout);
+  }, [searchInput]);
+
+  useEffect(() => {
     loadImports();
+  }, [loadImports]);
+
+  useEffect(() => {
     refreshRescanRequests();
 
     if (typeof window !== "undefined" && window.WebSocket) {
@@ -135,7 +160,7 @@ export default function SocAnalystVaptReports() {
             refreshRescanRequests();
           }
           if (["report_published", "client_review_completed", "vapt_due_date_proposed", "vapt_due_date_rejected", "vapt_cycle_closed"].includes(message.event)) {
-            loadImports();
+            loadImportsRef.current?.();
           }
         } catch {
           // ignore invalid websocket payload
@@ -153,7 +178,7 @@ export default function SocAnalystVaptReports() {
         wsRef.current?.close();
       };
     }
-  }, [loadImports, refreshRescanRequests]);
+  }, [refreshRescanRequests]);
 
   const handleDownload = useCallback(async (importId) => {
     const token = localStorage.getItem("token");
@@ -204,20 +229,7 @@ export default function SocAnalystVaptReports() {
   }, [dueDateRejectionDraft, loadImports]);
 
   // Distinct clients (organizations) with report counts; newest activity tracked.
-  const clientOptions = useMemo(() => {
-    const map = new Map();
-    for (const item of imports) {
-      const name = item.org_domain || "Unknown organization";
-      const entry = map.get(name) || { name, latest: null, count: 0 };
-      entry.count += 1;
-      const ts = Date.parse(item.created_at);
-      if (Number.isFinite(ts) && (entry.latest == null || ts > entry.latest)) {
-        entry.latest = ts;
-      }
-      map.set(name, entry);
-    }
-    return [...map.values()].sort((a, b) => a.name.localeCompare(b.name));
-  }, [imports]);
+  const clientOptions = pageInfo?.clients || [];
 
   const nextRescan = useMemo(() => {
     if (!rescanRequests || rescanRequests.length === 0) return null;
@@ -225,53 +237,31 @@ export default function SocAnalystVaptReports() {
   }, [rescanRequests]);
 
   // Default client = the one with the most recently uploaded report.
-  const mostRecentClient = clientOptions.reduce(
-    (best, c) => (best == null || c.latest > best.latest ? c : best),
-    null,
-  );
-  const effectiveClient = clientFilter || mostRecentClient?.name || null;
-
-  const clientImports = effectiveClient
-    ? imports.filter((i) => (i.org_domain || "Unknown organization") === effectiveClient)
-    : imports;
-
-  // Default year = current year when the client has reports in it, else newest.
-  const availableYears = getAvailableYears(clientImports);
-  const defaultYear =
-    availableYears.includes(CURRENT_YEAR) ? CURRENT_YEAR : availableYears[0] ?? null;
-  const effectiveYear = yearFilter ?? defaultYear;
-  const availableMonths = getAvailableMonths(clientImports, effectiveYear);
-
-  const periodScoped =
-    effectiveYear != null
-      ? filterImportsByPeriod(clientImports, { year: effectiveYear, month: monthFilter })
-      : clientImports;
+  const effectiveClientId = clientFilter || pageInfo?.effective_org_id || "";
+  const effectiveClient = clientOptions.find((client) => client.org_id === effectiveClientId);
+  const availableYears = pageInfo?.available_years || [];
+  const effectiveYear = yearFilter ?? pageInfo?.effective_year ?? null;
+  const availableMonths = pageInfo?.available_months || [];
 
   const query = search.trim().toLowerCase();
-  const filteredImports = query
-    ? periodScoped.filter((i) =>
-        [
-          i.file_name,
-          i.uploaded_by_email,
-          i.org_domain,
-          i.source_tool,
-        ].join(" ").toLowerCase().includes(query),
-      )
-    : periodScoped;
+  const filteredImports = imports;
 
   const handleClientChange = (value) => {
     setClientFilter(value);
     setYearFilter(null);
     setMonthFilter(null);
+    setPage(1);
   };
 
   const handleYearClick = (year) => {
     setYearFilter(year);
     setMonthFilter(null);
+    setPage(1);
   };
 
-  const totalFindings = filteredImports.reduce((acc, i) => acc + (i.total_findings || 0), 0);
-  const worstScore = filteredImports.reduce((acc, i) => Math.max(acc, i.risk_score || 0), 0);
+  const totalFindings = pageInfo?.summary?.total_findings || 0;
+  const worstScore = pageInfo?.summary?.worst_score || 0;
+  const totalPages = Math.max(1, Math.ceil((pageInfo?.total || 0) / (pageInfo?.page_size || 25)));
 
   return (
     <div className="min-h-screen text-slate-900 dark:text-slate-100">
@@ -312,7 +302,7 @@ export default function SocAnalystVaptReports() {
         <div className="mb-6 flex flex-wrap items-center gap-2">
           <span className="inline-flex items-center gap-2 rounded-xl border border-purple-200 bg-purple-50 px-3.5 py-2 text-xs font-bold text-purple-700 dark:border-purple-900 dark:bg-purple-950/30 dark:text-purple-300">
             <Database size={14} />
-            {filteredImports.length} report{filteredImports.length === 1 ? "" : "s"}
+            {pageInfo?.total || 0} report{pageInfo?.total === 1 ? "" : "s"}
           </span>
           <span className="inline-flex items-center gap-2 rounded-xl border border-sky-200 bg-sky-50 px-3.5 py-2 text-xs font-bold text-sky-700 dark:border-sky-900 dark:bg-sky-950/30 dark:text-sky-300">
             <Layers size={14} />
@@ -324,8 +314,8 @@ export default function SocAnalystVaptReports() {
           </span>
           <span className="inline-flex items-center gap-2 rounded-xl border border-slate-200 bg-white px-3.5 py-2 text-xs font-bold text-slate-600 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-300">
             <FileText size={14} />
-            {rescanRequests.length} pending rescan{rescanRequests.length === 1 ? "" : "s"}
-            {rescanRequests.length > 0 && (
+            {rescanTotal} pending rescan{rescanTotal === 1 ? "" : "s"}
+            {rescanTotal > 0 && (
               <button
                 type="button"
                 onClick={() => navigate('/admin/rescan-requests')}
@@ -364,18 +354,18 @@ export default function SocAnalystVaptReports() {
               </div>
               <select
                 id="soc-client-filter"
-                value={effectiveClient || ""}
+                value={effectiveClientId}
                 onChange={(e) => handleClientChange(e.target.value)}
                 className="min-w-[220px] rounded-xl border border-slate-200 bg-white px-3 py-2 text-sm font-semibold text-slate-800 shadow-sm outline-none transition focus:border-purple-400 focus:ring-2 focus:ring-purple-200 dark:border-slate-700 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-purple-500 dark:focus:ring-purple-900/40"
               >
                 {clientOptions.map((c) => (
-                  <option key={c.name} value={c.name}>
+                  <option key={c.org_id} value={c.org_id}>
                     {c.name} · {c.count} report{c.count === 1 ? "" : "s"}
                   </option>
                 ))}
               </select>
 
-              {clientImports.length > 0 && availableYears.length > 0 && (
+              {effectiveClient && availableYears.length > 0 && (
                 <>
                   <span className="hidden h-5 w-px bg-slate-200 dark:bg-slate-700 sm:block" />
                   <div className="flex flex-wrap items-center gap-1.5">
@@ -391,12 +381,12 @@ export default function SocAnalystVaptReports() {
                   </div>
                   <span className="hidden h-5 w-px bg-slate-200 dark:bg-slate-700 sm:block" />
                   <div className="flex flex-wrap items-center gap-1.5">
-                    <PeriodChip active={monthFilter == null} onClick={() => setMonthFilter(null)}>All</PeriodChip>
+                    <PeriodChip active={monthFilter == null} onClick={() => { setMonthFilter(null); setPage(1); }}>All</PeriodChip>
                     {availableMonths.map((month) => (
                       <PeriodChip
                         key={month}
                         active={monthFilter === month}
-                        onClick={() => setMonthFilter(month)}
+                        onClick={() => { setMonthFilter(month); setPage(1); }}
                       >
                         {MONTH_LABELS_SHORT[month - 1]}
                       </PeriodChip>
@@ -409,8 +399,8 @@ export default function SocAnalystVaptReports() {
                 <SearchIcon />
                 <input
                   type="text"
-                  value={search}
-                  onChange={(e) => setSearch(e.target.value)}
+                  value={searchInput}
+                  onChange={(e) => setSearchInput(e.target.value)}
                   placeholder="Search file, user…"
                   className="w-full rounded-xl border border-slate-200 bg-white py-2 pl-9 pr-3 text-sm text-slate-800 shadow-sm outline-none transition focus:border-purple-400 focus:ring-2 focus:ring-purple-200 dark:border-slate-800 dark:bg-slate-900 dark:text-slate-100 dark:focus:border-purple-500 dark:focus:ring-purple-900/40"
                 />
@@ -436,7 +426,7 @@ export default function SocAnalystVaptReports() {
               <p className="text-xs font-bold uppercase tracking-widest text-slate-500">Loading report library…</p>
             </div>
           </div>
-        ) : filteredImports.length === 0 ? (
+        ) : (pageInfo?.total || 0) === 0 ? (
           <div className="flex min-h-[50vh] flex-col items-center justify-center rounded-3xl border border-dashed border-slate-300 bg-white/60 p-12 text-center dark:border-slate-700 dark:bg-slate-900/40">
             <div className="mb-5 flex h-16 w-16 items-center justify-center rounded-full bg-slate-100 text-slate-400 dark:bg-slate-800">
               <Database size={28} />
@@ -444,7 +434,7 @@ export default function SocAnalystVaptReports() {
             <h2 className="text-xl font-bold text-slate-800 dark:text-slate-200">
               {query
                 ? "No matching reports"
-                : `No reports for ${effectiveClient} in ${effectiveYear}`
+                : `No reports for ${effectiveClient?.name || "this client"} in ${effectiveYear}`
                 }
             </h2>
             <p className="mt-2 max-w-sm text-sm leading-6 text-slate-500 dark:text-slate-400">
@@ -638,6 +628,15 @@ export default function SocAnalystVaptReports() {
                   })}
                 </tbody>
               </table>
+            </div>
+            <div className="flex items-center justify-between border-t border-slate-100 px-5 py-3 text-sm dark:border-slate-800">
+              <span className="text-slate-500 dark:text-slate-400">
+                Page {page} of {totalPages} · {pageInfo.total} reports
+              </span>
+              <div className="flex gap-2">
+                <button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Previous</button>
+                <button type="button" disabled={page >= totalPages} onClick={() => setPage((value) => value + 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Next</button>
+              </div>
             </div>
           </div>
         )}

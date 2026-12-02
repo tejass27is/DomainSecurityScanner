@@ -29,6 +29,14 @@ function getScopeDescription(scan) {
   if (scan.provider === "gcp") {
     return Array.isArray(scope.project_ids) ? scope.project_ids.join(", ") : "—";
   }
+  if (scan.provider === "m365") {
+    return scope.tenant_id || "—";
+  }
+  if (scan.provider === "github") {
+    return Array.isArray(scope.organization_names) && scope.organization_names.length
+      ? scope.organization_names.join(", ")
+      : "All repositories accessible to token";
+  }
   return "—";
 }
 
@@ -66,7 +74,7 @@ function AdminCloudAssessments() {
               Cloud assessment history
             </h1>
             <p className="mt-2 max-w-2xl text-sm text-slate-600 dark:text-slate-300">
-              See which client ran each AWS, Azure, or GCP assessment, its scope, and its status.
+              See which client ran each AWS, Azure, GCP, Microsoft 365, or GitHub assessment, its scope, and its status.
             </p>
           </div>
           <div className="flex flex-wrap gap-3">

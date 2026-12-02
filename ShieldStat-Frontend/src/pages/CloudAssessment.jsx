@@ -30,6 +30,8 @@ const cloudProviders = [
   { id: "aws", name: "Amazon Web Services", shortName: "AWS", description: "Access key and secret key" },
   { id: "azure", name: "Microsoft Azure", shortName: "Azure", description: "App registration and subscription" },
   { id: "gcp", name: "Google Cloud Platform", shortName: "GCP", description: "Service account key and projects" },
+  { id: "m365", name: "Microsoft 365", shortName: "M365", description: "Entra app registration" },
+  { id: "github", name: "GitHub", shortName: "GitHub", description: "Fine-grained personal access token" },
 ];
 const awsRegions = [
   "af-south-1",
@@ -199,6 +201,8 @@ function CloudAssessment({ adminMode = false }) {
     subscriptionIds: "",
     serviceAccountJson: "",
     projectIds: "",
+    organizationNames: "",
+    githubToken: "",
   });
   const [awsAllRegions, setAwsAllRegions] = useState(true);
   const [selectedAwsRegions, setSelectedAwsRegions] = useState([]);
@@ -366,12 +370,27 @@ function CloudAssessment({ adminMode = false }) {
         client_secret: form.clientSecret,
         subscription_ids: form.subscriptionIds.split(",").map((value) => value.trim()).filter(Boolean),
       };
-    } else {
+    } else if (provider === "gcp") {
       body = {
         provider,
         client_name: form.clientName.trim(),
         service_account_json: form.serviceAccountJson,
         project_ids: form.projectIds.split(",").map((value) => value.trim()).filter(Boolean),
+      };
+    } else if (provider === "m365") {
+      body = {
+        provider,
+        client_name: form.clientName.trim(),
+        tenant_id: form.tenantId.trim(),
+        client_id: form.clientId.trim(),
+        client_secret: form.clientSecret,
+      };
+    } else {
+      body = {
+        provider,
+        client_name: form.clientName.trim(),
+        personal_access_token: form.githubToken,
+        organization_names: form.organizationNames.split(",").map((value) => value.trim()).filter(Boolean),
       };
     }
 
@@ -395,6 +414,7 @@ function CloudAssessment({ adminMode = false }) {
         clientId: "",
         clientSecret: "",
         serviceAccountJson: "",
+        githubToken: "",
       }));
     } catch (requestError) {
       setError(requestError.message || "Could not start the cloud assessment.");
@@ -445,6 +465,7 @@ function CloudAssessment({ adminMode = false }) {
       clientId: "",
       clientSecret: "",
       serviceAccountJson: "",
+      githubToken: "",
     }));
   };
 
@@ -524,7 +545,7 @@ function CloudAssessment({ adminMode = false }) {
             {adminMode ? "Run Cloud Security Assessment" : "Cloud Security Assessment"}
           </h1>
           <p className="mt-2 max-w-2xl text-slate-600 dark:text-slate-400">
-            Assess AWS, Azure, and Google Cloud configurations and security checks.
+            Assess AWS, Azure, Google Cloud, Microsoft 365, and GitHub security configurations.
           </p>
         </div>
         <div className="flex items-center gap-2 self-start rounded-2xl border border-indigo-100 bg-indigo-50 px-4 py-3 text-sm font-semibold text-indigo-800 dark:border-indigo-900 dark:bg-indigo-950/60 dark:text-indigo-200">
@@ -561,7 +582,7 @@ function CloudAssessment({ adminMode = false }) {
         <form onSubmit={handleSubmit} className="space-y-5 rounded-3xl border border-slate-200 bg-white p-5 shadow-sm dark:border-slate-800 dark:bg-slate-900 sm:p-7">
           <div>
             <p className={labelClass}>Choose the cloud you want to assess</p>
-            <div className="mt-2 grid gap-3 sm:grid-cols-3" role="group" aria-label="Cloud provider">
+            <div className="mt-2 grid gap-3 sm:grid-cols-2 lg:grid-cols-3" role="group" aria-label="Cloud provider">
               {cloudProviders.map((cloudProvider) => {
                 const isSelected = provider === cloudProvider.id;
                 return (
@@ -597,6 +618,8 @@ function CloudAssessment({ adminMode = false }) {
               {provider === "aws" && "Enter AWS credentials"}
               {provider === "azure" && "Enter Azure credentials"}
               {provider === "gcp" && "Enter Google Cloud credentials"}
+              {provider === "m365" && "Enter Microsoft 365 credentials"}
+              {provider === "github" && "Enter GitHub credentials"}
             </h2>
             <p className="mt-1 text-xs text-slate-500 dark:text-slate-400">
               Credentials are only used for this scan. Do not enter your cloud-console password.
@@ -698,6 +721,39 @@ function CloudAssessment({ adminMode = false }) {
               <Field label="Project IDs (comma-separated)" value={form.projectIds} onChange={updateField("projectIds")} placeholder="project-id-1, project-id-2" />
               <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
                 Enter only the projects in scope and grant the service account read-only access.
+              </p>
+            </div>
+          )}
+
+          {provider === "m365" && (
+            <div className="grid gap-4 sm:grid-cols-2">
+              <Field label="Tenant ID" value={form.tenantId} onChange={updateField("tenantId")} />
+              <Field label="Application (client) ID" value={form.clientId} onChange={updateField("clientId")} />
+              <Field label="Client secret" type="password" value={form.clientSecret} onChange={updateField("clientSecret")} autoComplete="new-password" />
+              <p className="text-xs leading-5 text-slate-500 dark:text-slate-400 sm:col-span-2">
+                Use an Entra app registration with the read-only Microsoft Graph and Microsoft 365 permissions required by Prowler.
+              </p>
+            </div>
+          )}
+
+          {provider === "github" && (
+            <div className="space-y-4">
+              <Field
+                label="Fine-grained personal access token"
+                type="password"
+                value={form.githubToken}
+                onChange={updateField("githubToken")}
+                autoComplete="new-password"
+              />
+              <Field
+                label="Organization names (comma-separated, optional)"
+                value={form.organizationNames}
+                onChange={updateField("organizationNames")}
+                placeholder="organization-one, organization-two"
+                required={false}
+              />
+              <p className="text-xs leading-5 text-slate-500 dark:text-slate-400">
+                Select read-only token permissions for the repositories in scope. Leave organizations blank to scan repositories accessible to the token; enter organizations to include organization-level checks.
               </p>
             </div>
           )}
@@ -861,7 +917,9 @@ function CloudAssessment({ adminMode = false }) {
                     ? (scan.scope?.regions || (scan.scope?.region ? [scan.scope.region] : [])).join(", ") || "All enabled regions"
                     : scopeValues.length
                       ? scopeValues.join(", ")
-                      : "Account from supplied credentials";
+                      : scan.provider === "github"
+                        ? "All repositories accessible to token"
+                        : "Account from supplied credentials";
                   return (
                     <tr key={scan.scan_id} className="bg-white dark:bg-slate-900">
                       <td className="px-4 py-3">
@@ -950,7 +1008,18 @@ function CloudAssessment({ adminMode = false }) {
             </section>
           )}
           {selectedScan.status === "failed" && (
-            <p role="alert" className="rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-950/40 dark:text-rose-200">{selectedScan.error || "Assessment failed."}</p>
+            <div role="alert" className="space-y-3 rounded-xl bg-rose-50 p-4 text-sm text-rose-800 dark:bg-rose-950/40 dark:text-rose-200">
+              <p>{selectedScan.error || "Assessment failed."}</p>
+              {selectedScan.summary?.progress?.output_tail && (
+                <details>
+                  <summary className="cursor-pointer font-semibold">Show scanner output</summary>
+                  <pre className="mt-2 max-h-80 overflow-auto whitespace-pre-wrap break-words rounded-lg bg-slate-950 p-3 font-mono text-xs leading-5 text-emerald-100">
+                    {hideScannerBrand(selectedScan.summary.progress.output_tail)}
+                  </pre>
+                  <p className="mt-1 text-xs">Credential values are redacted from this output.</p>
+                </details>
+              )}
+            </div>
           )}
           {selectedScan.status === "completed" && (
             <>

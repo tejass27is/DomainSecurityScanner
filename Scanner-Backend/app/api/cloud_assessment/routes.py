@@ -108,6 +108,10 @@ def create_cloud_assessment(
         account_id = ", ".join(scope["subscription_ids"])
     elif provider == "gcp":
         account_id = ", ".join(scope["project_ids"])
+    elif provider == "m365":
+        account_id = scope["tenant_id"]
+    elif provider == "github":
+        account_id = ", ".join(scope.get("organization_names", []))
     summary = {
         "progress": {
             "stage": "queued",
@@ -195,7 +199,7 @@ def download_cloud_assessment_report(
     report = generate_cloud_assessment_pdf(
         _serialize_scan(scan, include_findings=True)
     )
-    provider = scan.provider if scan.provider in {"aws", "azure", "gcp"} else "cloud"
+    provider = scan.provider if scan.provider in {"aws", "azure", "gcp", "m365", "github"} else "cloud"
     return Response(
         content=report,
         media_type="application/pdf",

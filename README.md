@@ -156,9 +156,9 @@ API docs: `http://localhost:8000/docs` (Swagger).
 
 ### Cloud Security Assessment
 
-The dashboard's **Cloud Assessment** page runs the [Prowler CLI](https://github.com/prowler-cloud/prowler) against AWS, Azure, or GCP accounts. The backend Docker image installs Prowler 5.44.0 into an isolated `/opt/prowler` virtual environment to avoid conflicts with the app's Semgrep dependencies; rebuild the image to update Prowler. For local runs, install Prowler in a separate virtual environment and set `PROWLER_EXECUTABLE` to its CLI path. The scanner must have outbound access to the cloud provider APIs.
+The dashboard's **Cloud Assessment** page runs the [Prowler CLI](https://github.com/prowler-cloud/prowler) against AWS, Azure, GCP, Microsoft 365, and GitHub. The backend Docker image installs Prowler 5.46.0 into an isolated `/opt/prowler` virtual environment to avoid conflicts with the app's Semgrep dependencies; rebuild the image to update Prowler. For local runs, install Prowler in a separate virtual environment and set `PROWLER_EXECUTABLE` to its CLI path. The scanner must have outbound access to the provider APIs.
 
-Users submit read-only cloud credentials for each assessment. Credentials are passed directly to the Prowler process and are not saved in scan history. Azure subscriptions and GCP projects must be selected explicitly; the supplied AWS identity determines the AWS account in scope. Results are private to the user who started the assessment. Expose the dashboard and API over HTTPS, and use least-privilege cloud credentials.
+Users submit read-only credentials for each assessment. Credentials are passed to the scanner process and are not saved in scan history. Azure subscriptions and GCP projects must be selected explicitly; Microsoft 365 uses the supplied Entra tenant; GitHub can be scoped to organization names or all repositories accessible to the supplied token. Results are private to the user who started the assessment. Expose the dashboard and API over HTTPS, and use least-privilege credentials.
 
 | Method | Path | Description |
 |---|---|---|

@@ -100,7 +100,44 @@ class GcpAssessmentRequest(CloudAssessmentBaseRequest):
         return normalized
 
 
+class Microsoft365AssessmentRequest(CloudAssessmentBaseRequest):
+    provider: Literal["m365"]
+    tenant_id: str = Field(min_length=1, max_length=128)
+    client_id: str = Field(min_length=1, max_length=128)
+    client_secret: SecretStr = Field(min_length=1, max_length=4096)
+
+
+class GithubAssessmentRequest(CloudAssessmentBaseRequest):
+    provider: Literal["github"]
+    personal_access_token: SecretStr = Field(min_length=1, max_length=4096)
+    organization_names: list[str] | None = Field(default=None, max_length=50)
+
+    @field_validator("organization_names")
+    @classmethod
+    def validate_organization_names(
+        cls, values: list[str] | None
+    ) -> list[str] | None:
+        if values is None:
+            return None
+        normalized = [value.strip() for value in values]
+        if any(
+            not re.fullmatch(r"[A-Za-z0-9]+(?:-[A-Za-z0-9]+)*", value)
+            or len(value) > 39
+            for value in normalized
+        ):
+            raise ValueError("Enter valid GitHub organization names.")
+        if len({value.lower() for value in normalized}) != len(normalized):
+            raise ValueError("Select each GitHub organization only once.")
+        return normalized
+
+
 CloudAssessmentRequest = Annotated[
-    Union[AwsAssessmentRequest, AzureAssessmentRequest, GcpAssessmentRequest],
+    Union[
+        AwsAssessmentRequest,
+        AzureAssessmentRequest,
+        GcpAssessmentRequest,
+        Microsoft365AssessmentRequest,
+        GithubAssessmentRequest,
+    ],
     Field(discriminator="provider"),
 ]

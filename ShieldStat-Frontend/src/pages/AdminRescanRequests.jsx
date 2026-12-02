@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useCallback, useEffect, useState } from "react";
 import { CheckCircle2, Clock, FileText, Globe, User, Loader2 } from "lucide-react";
 import { getAdminVaptRescanRequests, postAdminApproveReschedule, postAdminRequestNewDate, postAdminVerificationDecision } from "../services/api";
 import ConfirmModal from "../components/ConfirmModal";
@@ -6,6 +6,8 @@ import { minimumDateTimeLocal, SOC_TIMEZONE, wallClockInstant } from "../utils/t
 
 export default function AdminRescanRequests() {
   const [rows, setRows] = useState([]);
+  const [pageInfo, setPageInfo] = useState(null);
+  const [page, setPage] = useState(1);
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState("");
   const [proposedMap, setProposedMap] = useState({});
@@ -14,21 +16,22 @@ export default function AdminRescanRequests() {
   const [toast, setToast] = useState(null);
   const [confirmModal, setConfirmModal] = useState({ open: false, scheduleId: null, action: null });
 
-  const load = async () => {
+  const load = useCallback(async () => {
     setLoading(true);
     setError("");
     try {
       const token = localStorage.getItem("token");
-      const data = await getAdminVaptRescanRequests(token);
-      setRows(data || []);
+      const data = await getAdminVaptRescanRequests(token, { page, page_size: 25 });
+      setRows(data?.items || []);
+      setPageInfo(data);
     } catch (err) {
       setError(err?.message || "Failed to load requests");
     } finally {
       setLoading(false);
     }
-  };
+  }, [page]);
 
-  useEffect(() => { load(); }, []);
+  useEffect(() => { load(); }, [load]);
 
   useEffect(() => {
     if (!toast?.text) return;
@@ -163,7 +166,7 @@ export default function AdminRescanRequests() {
               <p className="text-xs font-bold uppercase tracking-widest text-slate-500">Loading requests…</p>
             </div>
           </div>
-        ) : rows.length === 0 ? (
+        ) : (pageInfo?.total || 0) === 0 ? (
           <div className="rounded-2xl border border-slate-200 bg-white p-12 text-center shadow-sm dark:border-slate-800 dark:bg-slate-900">
             <span className="material-symbols-outlined mb-4 text-4xl text-slate-400">inbox</span>
             <p className="text-base font-semibold text-slate-900 dark:text-slate-100">No pending rescan requests</p>
@@ -288,6 +291,15 @@ export default function AdminRescanRequests() {
                 </div>
               </div>
             ))}
+            <div className="flex items-center justify-between border-t border-slate-200 px-5 py-3 text-sm dark:border-slate-800">
+              <span className="text-slate-500 dark:text-slate-400">
+                Page {page} of {Math.max(1, Math.ceil((pageInfo?.total || 0) / (pageInfo?.page_size || 25)))} · {pageInfo?.total || 0} requests
+              </span>
+              <div className="flex gap-2">
+                <button type="button" disabled={page <= 1} onClick={() => setPage((value) => value - 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Previous</button>
+                <button type="button" disabled={page >= Math.ceil((pageInfo?.total || 0) / (pageInfo?.page_size || 25))} onClick={() => setPage((value) => value + 1)} className="rounded-lg border border-slate-200 px-3 py-1.5 font-semibold disabled:opacity-40 dark:border-slate-700">Next</button>
+              </div>
+            </div>
           </div>
         )}
       </div>

@@ -2,7 +2,7 @@ import uuid
 
 from fastapi import APIRouter, Depends, HTTPException, Query, Request
 from fastapi.responses import StreamingResponse
-from sqlalchemy import Text, cast
+from sqlalchemy import Text, cast, extract, func, or_
 from sqlalchemy.orm import Session, load_only
 
 from app.api.admin.schemas import (
@@ -63,7 +63,7 @@ from app.api.admin.prowler_status import ProwlerVersionCheckError, get_prowler_v
 from app.api.admin.tool_updates import ToolUpdateError, dispatch_tool_update
 from app.api.webscan.acunetix import get_scanner_connection_status
 from app.api.vapt.report_generator import generate_vapt_report_pdf, generate_vapt_verification_report_pdf, generate_vapt_report_xlsx, generate_vapt_verification_report_xlsx
-from app.api.vapt.routes import _region_display_name, _require_open_vapt_cycle, _to_detail, _to_list_item, _uploader_email_map, _verification_download_filename
+from app.api.vapt.routes import _region_display_name, _require_open_vapt_cycle, _to_detail, _to_list_item, _uploader_email_map, _verification_download_filename, _vapt_period_filters
 from app.api.vapt import schedule_service
 from app.core.middleware import (
     require_admin,
@@ -453,11 +453,111 @@ async def schedule_vapt_rescan_admin(
 
 @router.get("/vapt/imports")
 def list_all_vapt_imports(
+    page: int | None = Query(None, ge=1),
+    page_size: int = Query(25, ge=1, le=100),
+    org_id: str | None = None,
+    year: str | None = None,
+    month: int | None = Query(None, ge=1, le=12),
+    search: str | None = None,
     db: Session = Depends(get_db),
     _current_user: User = Depends(require_admin_or_soc_analyst),
 ):
-    """Every VAPT import across all organizations (with uploader + org)."""
-    records = db.query(VaptImport).order_by(VaptImport.created_at.desc()).all()
+    """Return VAPT imports, optionally paged for the SOC report library."""
+    base_query = db.query(VaptImport)
+    if page is None:
+        records = base_query.order_by(VaptImport.created_at.desc()).all()
+        emails = _uploader_email_map(db, records)
+        org_domains = _org_domain_map(db, records)
+        items = []
+        for r in records:
+            item = _to_list_item(r, uploader_email=emails.get(str(r.uploaded_by)) if r.uploaded_by else None)
+            item["org_domain"] = org_domains.get(r.org_id)
+            items.append(item)
+        return items
+
+    client_rows = (
+        db.query(
+            VaptImport.org_id,
+            func.max(VaptImport.created_at),
+            func.count(VaptImport.import_id),
+        )
+        .group_by(VaptImport.org_id)
+        .all()
+    )
+    client_org_ids = [row[0] for row in client_rows if row[0]]
+    orgs = db.query(Organization).filter(Organization.org_id.in_(client_org_ids)).all() if client_org_ids else []
+    org_domains_by_id = {}
+    for org in orgs:
+        value = org.domain
+        if isinstance(value, list):
+            value = ", ".join(str(domain) for domain in value if domain)
+        elif not isinstance(value, str):
+            value = str(value) if value is not None else None
+        org_domains_by_id[org.org_id] = value or None
+    clients = [
+        {
+            "org_id": row[0],
+            "name": org_domains_by_id.get(row[0]) or "Unknown organization",
+            "latest": row[1].isoformat() if row[1] else None,
+            "count": int(row[2] or 0),
+        }
+        for row in client_rows
+        if row[0]
+    ]
+    latest_client = max(
+        (row for row in client_rows if row[0]),
+        key=lambda row: row[1] or datetime.min,
+        default=None,
+    )
+    effective_org_id = (
+        None if org_id == "all"
+        else org_id or (latest_client[0] if latest_client else None)
+    )
+
+    query = (
+        db.query(VaptImport)
+        .outerjoin(User, VaptImport.uploaded_by == User.user_id)
+        .outerjoin(Organization, VaptImport.org_id == Organization.org_id)
+    )
+    if effective_org_id:
+        query = query.filter(VaptImport.org_id == effective_org_id)
+
+    year_query = db.query(extract("year", VaptImport.created_at))
+    if effective_org_id:
+        year_query = year_query.filter(VaptImport.org_id == effective_org_id)
+    available_years = [
+        int(row[0])
+        for row in year_query.distinct().all()
+        if row[0] is not None
+    ]
+    available_years.sort(reverse=True)
+    query, effective_year = _vapt_period_filters(query, available_years, year, month)
+    search_text = (search or "").strip()
+    if search_text:
+        pattern = f"%{search_text}%"
+        query = query.filter(
+            or_(
+                VaptImport.file_name.ilike(pattern),
+                User.email.ilike(pattern),
+                cast(Organization.domain, Text).ilike(pattern),
+                VaptImport.source_tool.ilike(pattern),
+            )
+        )
+
+    total = query.order_by(None).count()
+    total_findings, worst_score = (
+        query.with_entities(
+            func.coalesce(func.sum(VaptImport.total_findings), 0),
+            func.coalesce(func.max(VaptImport.risk_score), 0),
+        ).first()
+        or (0, 0)
+    )
+    records = (
+        query.order_by(VaptImport.created_at.desc(), VaptImport.import_id.desc())
+        .offset((page - 1) * page_size)
+        .limit(page_size)
+        .all()
+    )
     emails = _uploader_email_map(db, records)
     org_domains = _org_domain_map(db, records)
     items = []
@@ -465,7 +565,31 @@ def list_all_vapt_imports(
         item = _to_list_item(r, uploader_email=emails.get(str(r.uploaded_by)) if r.uploaded_by else None)
         item["org_domain"] = org_domains.get(r.org_id)
         items.append(item)
-    return items
+    available_months = []
+    if effective_year is not None:
+        month_query = db.query(extract("month", VaptImport.created_at)).filter(
+            extract("year", VaptImport.created_at) == effective_year
+        )
+        if effective_org_id:
+            month_query = month_query.filter(VaptImport.org_id == effective_org_id)
+        available_months = sorted(
+            int(row[0]) for row in month_query.distinct().all() if row[0] is not None
+        )
+    return {
+        "items": items,
+        "total": total,
+        "page": page,
+        "page_size": page_size,
+        "clients": sorted(clients, key=lambda client: client["name"].lower()),
+        "effective_org_id": effective_org_id,
+        "available_years": available_years,
+        "available_months": available_months,
+        "effective_year": effective_year,
+        "summary": {
+            "total_findings": int(total_findings or 0),
+            "worst_score": int(worst_score or 0),
+        },
+    }
 
 
 @router.get("/vapt/imports/{import_id}")

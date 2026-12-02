@@ -121,6 +121,76 @@ def test_cloud_assessment_pdf_uses_executive_report_layout():
     assert "\u25a0" not in text
 
 
+@pytest.mark.parametrize(
+    ("provider", "scope", "target_label", "target_value", "location_label", "location_value"),
+    [
+        (
+            "m365",
+            {"tenant_id": "m365-tenant-123"},
+            "MICROSOFT 365 TENANT",
+            "m365-tenant-123",
+            "Tenant scope",
+            "Tenant-wide",
+        ),
+        (
+            "github",
+            {"organization_names": ["example-org"]},
+            "GITHUB ORGANIZATION / REPOSITORIES",
+            "example-org",
+            "Organization / scope",
+            "Organization / repository",
+        ),
+    ],
+)
+def test_cloud_assessment_pdf_preserves_provider_scope_and_resource_findings(
+    provider, scope, target_label, target_value, location_label, location_value
+):
+    report = generate_cloud_assessment_pdf(
+        {
+            "provider": provider,
+            "scope": scope,
+            "status": "completed",
+            "summary": {
+                "total_checks": 2,
+                "failed_checks": 2,
+                "severity_counts": {"high": 2},
+            },
+            "findings": [
+                {
+                    "check_id": "same-check",
+                    "title": "Review security configuration",
+                    "status": "FAIL",
+                    "severity": "high",
+                    "service": provider,
+                    "resource_id": f"{provider}-resource-one",
+                    "status_extended": "First resource needs attention.",
+                },
+                {
+                    "check_id": "same-check",
+                    "title": "Review security configuration",
+                    "status": "FAIL",
+                    "severity": "high",
+                    "service": provider,
+                    "resource_id": f"{provider}-resource-two",
+                    "status_extended": "Second resource needs attention.",
+                },
+            ],
+        }
+    )
+
+    text = " ".join(
+        page.extract_text() or "" for page in PdfReader(BytesIO(report)).pages
+    ).replace("\n", " ")
+
+    assert target_label in text
+    assert target_value in text
+    assert location_label in text
+    assert location_value in text
+    assert f"{provider}-resource-one" in text
+    assert f"{provider}-resource-two" in text
+    assert text.count("Review security configuration") == 2
+
+
 def test_cloud_assessment_access_requires_admin_approval():
     unapproved_user = SimpleNamespace(cloud_assessment_approved=False)
 
@@ -363,6 +433,64 @@ def test_cloud_assessment_request_requires_explicit_azure_and_gcp_scope():
         )
 
 
+def test_microsoft_365_request_keeps_tenant_scope_separate_from_credentials():
+    request = TypeAdapter(CloudAssessmentRequest).validate_python(
+        {
+            "provider": "m365",
+            "tenant_id": "tenant-id",
+            "client_id": "application-id",
+            "client_secret": "m365-secret",
+        }
+    )
+
+    provider, scope, credentials = request_credentials(request)
+
+    assert provider == "m365"
+    assert scope == {"tenant_id": "tenant-id"}
+    assert credentials == {
+        "tenant_id": "tenant-id",
+        "client_id": "application-id",
+        "client_secret": "m365-secret",
+    }
+
+
+def test_github_request_supports_optional_organization_scope():
+    request = TypeAdapter(CloudAssessmentRequest).validate_python(
+        {
+            "provider": "github",
+            "personal_access_token": "github-secret",
+            "organization_names": [" Example-Org ", "another-org"],
+        }
+    )
+
+    provider, scope, credentials = request_credentials(request)
+
+    assert provider == "github"
+    assert scope == {"organization_names": ["Example-Org", "another-org"]}
+    assert credentials == {"personal_access_token": "github-secret"}
+    assert "github-secret" not in json.dumps(scope)
+
+
+@pytest.mark.parametrize(
+    "organization_names",
+    [
+        ["valid-org", "VALID-ORG"],
+        ["-invalid-org"],
+        ["invalid org"],
+        ["a" * 40],
+    ],
+)
+def test_github_request_rejects_invalid_organization_scope(organization_names):
+    with pytest.raises(ValidationError):
+        TypeAdapter(CloudAssessmentRequest).validate_python(
+            {
+                "provider": "github",
+                "personal_access_token": "github-secret",
+                "organization_names": organization_names,
+            }
+        )
+
+
 def test_gcp_credentials_are_not_in_assessment_scope():
     request = TypeAdapter(CloudAssessmentRequest).validate_python(
         {
@@ -401,6 +529,33 @@ def test_prowler_command_uses_selected_cloud_scope_and_csv_output(tmp_path):
     assert str(tmp_path) in command
 
 
+def test_microsoft_365_prowler_command_uses_service_principal_auth(tmp_path):
+    command = _scan_command(
+        "m365",
+        tmp_path,
+        {"tenant_id": "tenant-id"},
+        executable="prowler",
+    )
+
+    assert command[:2] == ["prowler", "m365"]
+    assert "--sp-env-auth" in command
+
+
+def test_github_prowler_command_respects_organization_scope(tmp_path):
+    command = _scan_command(
+        "github",
+        tmp_path,
+        {"organization_names": ["org-one", "org-two"]},
+        executable="prowler",
+    )
+
+    assert command[:2] == ["prowler", "github"]
+    assert command[command.index("--organization") + 1 :] == [
+        "org-one",
+        "org-two",
+    ]
+
+
 @pytest.mark.parametrize(
     ("scope", "expected_region_args"),
     [
@@ -437,6 +592,7 @@ def test_assessment_environment_does_not_reuse_host_cloud_credentials():
             "AWS_SECRET_ACCESS_KEY": "host-secret",
             "AZURE_CLIENT_SECRET": "host-azure-secret",
             "GOOGLE_APPLICATION_CREDENTIALS": "host-service-account.json",
+            "GITHUB_PERSONAL_ACCESS_TOKEN": "host-github-token",
             "PATH": "scanner-path",
         },
         "aws",
@@ -447,6 +603,7 @@ def test_assessment_environment_does_not_reuse_host_cloud_credentials():
     assert process_environment["AWS_SECRET_ACCESS_KEY"] == "scan-secret"
     assert "AZURE_CLIENT_SECRET" not in process_environment
     assert "GOOGLE_APPLICATION_CREDENTIALS" not in process_environment
+    assert "GITHUB_PERSONAL_ACCESS_TOKEN" not in process_environment
     assert process_environment["PATH"] == "scanner-path"
 
 
@@ -472,6 +629,16 @@ def test_assessment_environment_does_not_reuse_host_cloud_credentials():
                 )
             },
             "gcp-secret",
+        ),
+        (
+            "m365",
+            {"tenant_id": "tenant", "client_id": "client", "client_secret": "m365-secret"},
+            "m365-secret",
+        ),
+        (
+            "github",
+            {"personal_access_token": "github-secret"},
+            "github-secret",
         ),
     ],
 )
@@ -507,9 +674,12 @@ def test_credential_preflight_uses_provider_credentials_without_cli_secrets(
         assert "GOOGLE_APPLICATION_CREDENTIALS" not in captured["env"]
     else:
         assert captured["input"] is None
-        credential_variable = (
-            "AWS_SECRET_ACCESS_KEY" if provider == "aws" else "AZURE_CLIENT_SECRET"
-        )
+        credential_variable = {
+            "aws": "AWS_SECRET_ACCESS_KEY",
+            "azure": "AZURE_CLIENT_SECRET",
+            "m365": "AZURE_CLIENT_SECRET",
+            "github": "GITHUB_PERSONAL_ACCESS_TOKEN",
+        }[provider]
         assert captured["env"][credential_variable] == expected_secret
     assert account_id == ("123456789012" if provider == "aws" else None)
 def test_failed_credential_preflight_does_not_consume_scan_quota(monkeypatch):
@@ -677,8 +847,24 @@ def test_prowler_findings_are_normalized_and_summarized():
             "informational": 0,
             "low": 0,
             "medium": 0,
-        },
+        }
     }
+
+
+def test_prowler_csv_findings_are_loaded_from_nested_provider_output(tmp_path):
+    nested_output = tmp_path / "github" / "organization"
+    nested_output.mkdir(parents=True)
+    (nested_output / "assessment.csv").write_text(
+        "CHECK_ID;CHECK_TITLE;STATUS;SEVERITY;SERVICE_NAME;RESOURCE_UID\n"
+        "github_repo_private;Repository visibility;FAIL;high;github;org/repo\n",
+        encoding="utf-8",
+    )
+
+    findings = cloud_assessment_service._load_csv_findings(tmp_path)
+
+    assert len(findings) == 1
+    assert findings[0]["check_id"] == "github_repo_private"
+    assert findings[0]["resource_id"] == "org/repo"
 
 
 def test_cloud_assessment_summary_counts_errored_and_skipped_checks():

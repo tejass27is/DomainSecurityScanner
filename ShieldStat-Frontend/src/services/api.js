@@ -1045,9 +1045,20 @@ export function decideRegionChecklist(orgId, regionCode, status, note, token, fl
   });
 }
 
-export function getVaptImports(token) {
+function appendQueryParams(path, params) {
+  const query = new URLSearchParams();
+  Object.entries(params || {}).forEach(([key, value]) => {
+    if (value !== undefined && value !== null && value !== "") {
+      query.set(key, String(value));
+    }
+  });
+  const suffix = query.toString();
+  return suffix ? `${path}?${suffix}` : path;
+}
+
+export function getVaptImports(token, params) {
   // skipCache so a freshly uploaded import always shows up immediately.
-  return request("/vapt/imports", { token, skipCache: true });
+  return request(appendQueryParams("/vapt/imports", params), { token, skipCache: true });
 }
 
 export function getVaptImport(importId, token) {
@@ -1124,8 +1135,8 @@ export function deleteVaptImportAdmin(importId, token) {
 
 // ─── Platform-wide VAPT view (admins + SOC analysts, read-only) ─────────────
 
-export function getAllVaptImports(token) {
-  return request("/admin/vapt/imports", { token, skipCache: true });
+export function getAllVaptImports(token, params) {
+  return request(appendQueryParams("/admin/vapt/imports", params), { token, skipCache: true });
 }
 
 export function getVaptImportAdmin(importId, token) {
@@ -1145,8 +1156,8 @@ export function getVaptOrganizations(token) {
 }
 
 // Admin: rescan requests
-export function getAdminVaptRescanRequests(token) {
-  return request(`/vapt/admin/vapt/rescan-requests`, { token });
+export function getAdminVaptRescanRequests(token, params) {
+  return request(appendQueryParams("/vapt/admin/vapt/rescan-requests", params), { token, skipCache: true });
 }
 
 export function postAdminApproveReschedule(scheduleId, token) {

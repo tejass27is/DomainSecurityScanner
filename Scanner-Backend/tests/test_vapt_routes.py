@@ -12,6 +12,7 @@ os.environ.setdefault("DATABASE_URL", "sqlite:///:memory:")
 from fastapi import HTTPException, UploadFile
 from openpyxl import load_workbook
 from pypdf import PdfReader
+from sqlalchemy import event
 from sqlalchemy.orm import Session
 from starlette.datastructures import UploadFile as StarletteUploadFile
 
@@ -65,6 +66,8 @@ from app.api.vapt.routes import (
     download_approved_onboarding_bundle,
     get_vapt_access_status,
     get_vapt_import,
+    list_admin_rescan_requests,
+    list_vapt_imports,
     list_approved_vapt_onboarding,
     list_vapt_access_requests,
     propose_initial_vapt_date,
@@ -87,7 +90,8 @@ from app.api.vapt.routes import (
 )
 from app.api.vapt.maintenance import expire_missed_vapt_rescans, run_unopened_report_reminders
 from app.api.vapt.normalizer import group_stored_findings, normalize_import
-from app.api.admin.service import get_users_by_org
+from app.api.admin.service import _get_admin_vapt_org_summaries, get_users_by_org
+from app.api.admin.routes import list_all_vapt_imports
 from app.api.vapt.schemas import VaptFindingStatusUpdate, VaptImportDetail, VaptImportListItem
 from app.api.vapt.report_generator import (
     generate_vapt_report_pdf,
@@ -116,6 +120,214 @@ def _complete_region_checklist_answers():
 
 def _future_testing_start():
     return (datetime.now(timezone.utc) + timedelta(days=30)).isoformat()
+
+
+def test_vapt_report_list_pagination_and_filters():
+    org_id = f"org-pagination-{uuid.uuid4()}"
+    db = Session(bind=engine)
+    try:
+        db.add_all([
+            VaptImport(
+                org_id=org_id,
+                file_name="us-may.nessus",
+                file_format="nessus",
+                source_tool="nessus",
+                region="US",
+                created_at=datetime(2025, 5, 10),
+                total_findings=3,
+                risk_score=30,
+            ),
+            VaptImport(
+                org_id=org_id,
+                file_name="us-june.nessus",
+                file_format="nessus",
+                source_tool="nessus",
+                region="US",
+                created_at=datetime(2025, 6, 10),
+                total_findings=4,
+                risk_score=40,
+            ),
+            VaptImport(
+                org_id=org_id,
+                file_name="eu-may.nessus",
+                file_format="nessus",
+                source_tool="nessus",
+                region="EU",
+                created_at=datetime(2025, 5, 15),
+                total_findings=5,
+                risk_score=50,
+            ),
+        ])
+        db.commit()
+        user = User(
+            user_id=f"user-{org_id}",
+            org_id=org_id,
+            email="pagination@example.com",
+            password="hashed",
+            role="owner",
+        )
+
+        filtered = list_vapt_imports(
+            page=1,
+            page_size=25,
+            year="2025",
+            month=5,
+            region="US",
+            db=db,
+            current_user=user,
+        )
+        assert filtered["total"] == 1
+        assert [item["file_name"] for item in filtered["items"]] == ["us-may.nessus"]
+
+        first_page = list_vapt_imports(
+            page=1,
+            page_size=2,
+            year="all",
+            month=None,
+            region=None,
+            db=db,
+            current_user=user,
+        )
+        second_page = list_vapt_imports(
+            page=2,
+            page_size=2,
+            year="all",
+            month=None,
+            region=None,
+            db=db,
+            current_user=user,
+        )
+        assert first_page["total"] == 3
+        assert len(first_page["items"]) == 2
+        assert len(second_page["items"]) == 1
+        assert first_page["items"][0]["created_at"] >= first_page["items"][1]["created_at"]
+    finally:
+        db.query(VaptImport).filter(VaptImport.org_id == org_id).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
+def test_soc_vapt_report_list_pagination():
+    org_id = f"org-soc-pagination-{uuid.uuid4()}"
+    db = Session(bind=engine)
+    try:
+        db.add_all([
+            VaptImport(
+                org_id=org_id,
+                file_name=f"report-{index}.nessus",
+                file_format="nessus",
+                source_tool="nessus",
+                region="US",
+                created_at=datetime(2025, 5, index + 1),
+                total_findings=index,
+                risk_score=index * 10,
+            )
+            for index in range(3)
+        ])
+        db.commit()
+
+        first_page = list_all_vapt_imports(
+            page=1,
+            page_size=2,
+            org_id=org_id,
+            year="all",
+            month=None,
+            search=None,
+            db=db,
+            _current_user=User(
+                user_id=f"soc-{org_id}",
+                email="soc-pagination@example.com",
+                password="hashed",
+                role="soc_analyst",
+            ),
+        )
+        second_page = list_all_vapt_imports(
+            page=2,
+            page_size=2,
+            org_id=org_id,
+            year="all",
+            month=None,
+            search=None,
+            db=db,
+            _current_user=User(
+                user_id=f"soc-{org_id}",
+                email="soc-pagination@example.com",
+                password="hashed",
+                role="soc_analyst",
+            ),
+        )
+        assert first_page["total"] == 3
+        assert len(first_page["items"]) == 2
+        assert len(second_page["items"]) == 1
+        assert first_page["effective_org_id"] == org_id
+    finally:
+        db.query(VaptImport).filter(VaptImport.org_id == org_id).delete(synchronize_session=False)
+        db.commit()
+        db.close()
+
+
+def test_admin_rescan_request_list_pagination():
+    org_id = str(uuid.uuid4())
+    client_id = str(uuid.uuid4())
+    soc_id = str(uuid.uuid4())
+    db = Session(bind=engine)
+    try:
+        client = User(
+            user_id=client_id,
+            org_id=org_id,
+            email=f"{client_id}@example.com",
+            password="hashed",
+            role="owner",
+        )
+        soc = User(
+            user_id=soc_id,
+            email=f"{soc_id}@example.com",
+            password="hashed",
+            role="soc_analyst",
+        )
+        organization = Organization(org_id=org_id, user_id=client_id, max_domains=1)
+        record = VaptImport(
+            org_id=org_id,
+            file_name="rescan-pagination.nessus",
+            file_format="nessus",
+            source_tool="nessus",
+        )
+        db.add_all([client, soc, organization, record])
+        db.flush()
+        db.add_all([
+            VaptRescanSchedule(
+                import_id=record.import_id,
+                org_id=org_id,
+                created_by=client_id,
+                scheduled_at=datetime(2025, 5, index + 1, tzinfo=timezone.utc),
+                status="requested",
+            )
+            for index in range(3)
+        ])
+        db.commit()
+
+        first_page = list_admin_rescan_requests(
+            page=1,
+            page_size=2,
+            db=db,
+            current_user=soc,
+        )
+        second_page = list_admin_rescan_requests(
+            page=2,
+            page_size=2,
+            db=db,
+            current_user=soc,
+        )
+        assert first_page["total"] == 3
+        assert len(first_page["items"]) == 2
+        assert len(second_page["items"]) == 1
+    finally:
+        db.query(VaptRescanSchedule).filter(VaptRescanSchedule.org_id == org_id).delete(synchronize_session=False)
+        db.query(VaptImport).filter(VaptImport.org_id == org_id).delete(synchronize_session=False)
+        db.query(Organization).filter(Organization.org_id == org_id).delete(synchronize_session=False)
+        db.query(User).filter(User.user_id.in_([client_id, soc_id])).delete(synchronize_session=False)
+        db.commit()
+        db.close()
 
 
 def test_vapt_pdf_generation_includes_region_without_callback_name_error():
@@ -1265,6 +1477,84 @@ def test_admin_organization_users_include_owner_and_unverified_members():
         assert result["admin"] == []
         assert result["soc_analysts"] == []
     finally:
+        db.close()
+
+
+def test_admin_vapt_org_summaries_use_batched_queries():
+    org_ids = [str(uuid.uuid4()) for _ in range(3)]
+    user_ids = [str(uuid.uuid4()) for _ in org_ids]
+    region_code = f"ADMIN-{uuid.uuid4().hex[:8]}"
+    db = Session(bind=engine)
+    query_counts = {"regions": 0, "imports": 0}
+
+    def count_summary_query(_connection, _cursor, statement, _parameters, _context, _executemany):
+        if "organization_regions" in statement.lower():
+            query_counts["regions"] += 1
+        if "from vapt_imports" in statement.lower():
+            query_counts["imports"] += 1
+
+    try:
+        users = [
+            User(
+                user_id=user_id,
+                org_id=org_id,
+                email=f"{user_id}@example.com",
+                password="hashed",
+                role="owner",
+            )
+            for org_id, user_id in zip(org_ids, user_ids)
+        ]
+        organizations = [
+            Organization(org_id=org_id, user_id=user_id, domain=f"{index}.example.com")
+            for index, (org_id, user_id) in enumerate(zip(org_ids, user_ids))
+        ]
+        region = Region(code=region_code, name="Pagination test region")
+        db.add_all([*users, *organizations, region])
+        db.flush()
+        db.add_all([
+            OrganizationRegion(
+                org_id=org_ids[0],
+                region_id=region.region_id,
+                status="approved",
+                checklist_review_status="approved",
+            ),
+            *[
+                VaptImport(
+                    org_id=org_id,
+                    file_name=f"{index}.nessus",
+                    file_format="nessus",
+                    source_tool="nessus",
+                    created_at=datetime(2025, 1, index + 1),
+                )
+                for index, org_id in enumerate(org_ids)
+            ],
+        ])
+        db.commit()
+
+        event.listen(engine, "before_cursor_execute", count_summary_query)
+        summaries = _get_admin_vapt_org_summaries(db, org_ids)
+        event.remove(engine, "before_cursor_execute", count_summary_query)
+
+        assert query_counts == {"regions": 1, "imports": 1}
+        assert summaries[org_ids[0]]["report_count"] == 1
+        assert summaries[org_ids[0]]["approved_regions"] == [
+            {
+                "code": region_code,
+                "name": "Pagination test region",
+                "checklist_review_status": "approved",
+            }
+        ]
+        assert summaries[org_ids[1]]["report_count"] == 1
+        assert summaries[org_ids[2]]["report_count"] == 1
+    finally:
+        if event.contains(engine, "before_cursor_execute", count_summary_query):
+            event.remove(engine, "before_cursor_execute", count_summary_query)
+        db.query(VaptImport).filter(VaptImport.org_id.in_(org_ids)).delete(synchronize_session=False)
+        db.query(OrganizationRegion).filter(OrganizationRegion.org_id.in_(org_ids)).delete(synchronize_session=False)
+        db.query(Organization).filter(Organization.org_id.in_(org_ids)).delete(synchronize_session=False)
+        db.query(User).filter(User.user_id.in_(user_ids)).delete(synchronize_session=False)
+        db.query(Region).filter(Region.code == region_code).delete(synchronize_session=False)
+        db.commit()
         db.close()
 
 
